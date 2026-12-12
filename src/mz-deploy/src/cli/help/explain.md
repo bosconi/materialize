@@ -39,8 +39,8 @@ object type that supports indexes.
 ## Flags
 
 - `--docker-image <IMAGE>` — Materialize Docker image to use. Defaults to
-  the image configured in `project.toml`. Only takes effect when a new
-  container is created (see step 3).
+  the image configured in `project.toml`. A sandbox running a different image
+  is recreated (see step 3).
 
 ## Examples
 
