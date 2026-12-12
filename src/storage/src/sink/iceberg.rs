@@ -83,7 +83,7 @@
 //! `mz-frontier` property to track progress.
 
 use std::cmp::Ordering;
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::convert::Infallible;
 use std::future::Future;
 use std::time::Instant;
@@ -92,8 +92,9 @@ use std::{cell::RefCell, rc::Rc, sync::Arc};
 use anyhow::{Context, anyhow};
 use arrow::array::{ArrayRef, Int32Array, Int64Array, RecordBatch};
 use arrow::datatypes::{DataType, Field, Schema as ArrowSchema};
-use differential_dataflow::trace::BatchReader;
+use differential_dataflow::trace::Span;
 use differential_dataflow::trace::implementations::ord_neu::OrdValBatch;
+use differential_dataflow::trace::implementations::spine_fueled::SpineBatch;
 use differential_dataflow::trace::implementations::{BatchContainer, Layout};
 use differential_dataflow::{Hashable, VecCollection};
 use futures::StreamExt;
@@ -102,8 +103,8 @@ use iceberg::arrow::{
     arrow_schema_to_schema, arrow_schema_to_schema_auto_assign_ids, schema_to_arrow_schema,
 };
 use iceberg::spec::{
-    DataFile, FormatVersion, NestedField, PrimitiveType, Snapshot, StructType, Type,
-    read_data_files_from_avro, write_data_files_to_avro,
+    DataFile, FormatVersion, NestedField, NestedFieldRef, PrimitiveType, Snapshot, StructType,
+    Type, read_data_files_from_avro, write_data_files_to_avro,
 };
 use iceberg::spec::{Schema, SchemaRef};
 use iceberg::table::Table;
@@ -165,9 +166,11 @@ use crate::render::sinks::{PkViolationWarner, SinkBatchStream, SinkRender};
 use crate::statistics::SinkStatistics;
 use crate::storage_state::StorageState;
 
-/// Set the default capacity for the array builders inside the ArrowBuilder. This is the
-/// number of items each builder can hold before it needs to allocate more memory.
-const DEFAULT_ARRAY_BUILDER_ITEM_CAPACITY: usize = 1024;
+/// The number of buffered rows at which they are written out as one record batch.
+const MAX_BUFFERED_ROWS: usize = 1024;
+/// The size of buffered rows, as measured by [`ArrowBuilder::buffered_bytes`], at which they
+/// are written out early. Bounds the memory a batch of very wide rows can hold.
+const MAX_BUFFERED_BYTES: usize = 8 * 1024 * 1024;
 /// Set the default buffer capacity for the string and binary array builders inside the
 /// ArrowBuilder. This is the number of bytes each builder can hold before it needs to allocate
 /// more memory.
@@ -213,7 +216,166 @@ trait EnvelopeHandler: Send {
     /// this to disable memory-intensive optimisations like seen-rows deduplication.
     async fn create_writer(&self, is_snapshot: bool) -> anyhow::Result<Box<dyn IcebergWriter>>;
 
-    fn row_to_batch(&self, diff_pair: DiffPair<Row>, ts: Timestamp) -> anyhow::Result<RecordBatch>;
+    /// Create an empty [`RowBatchBuilder`] whose batches the writers from
+    /// [`Self::create_writer`] accept.
+    fn new_row_batch(&self) -> RowBatchBuilder;
+}
+
+/// Buffers the rows of consecutive diff pairs, so that they reach the writer in few
+/// [`RecordBatch`]es.
+struct RowBatchBuilder {
+    /// The buffered retractions, if they form a batch of their own that is written ahead of
+    /// `rows`.
+    retractions: Option<RowBatch>,
+    /// The buffered insertions. If `retractions` is `None`, also the retractions, in the
+    /// order the rows were pushed.
+    rows: RowBatch,
+    /// The key of the diff pair pushed last. Only tracked if `retractions` is `Some`.
+    last_key: Option<Row>,
+}
+
+impl RowBatchBuilder {
+    fn new(
+        row_schema: Arc<ArrowSchema>,
+        batch_schema: Arc<ArrowSchema>,
+        with_timestamps: bool,
+        retractions_first: bool,
+    ) -> Self {
+        let batch = || RowBatch {
+            row_schema: Arc::clone(&row_schema),
+            batch_schema: Arc::clone(&batch_schema),
+            rows: None,
+            diffs: Vec::new(),
+            timestamps: with_timestamps.then(Vec::new),
+        };
+        Self {
+            retractions: retractions_first.then(batch),
+            rows: batch(),
+            last_key: None,
+        }
+    }
+
+    /// Buffers the `before` half of `diff_pair` as a retraction and its `after` half as an
+    /// insertion, first writing the buffered rows to `writer` if `diff_pair` cannot join
+    /// them. Returns how many rows were written.
+    ///
+    /// All diff pairs of a `key` must be pushed consecutively.
+    async fn push(
+        &mut self,
+        key: &Option<Row>,
+        diff_pair: DiffPair<Row>,
+        ts: Timestamp,
+        writer: &mut Box<dyn IcebergWriter>,
+    ) -> anyhow::Result<u64> {
+        let mut must_flush = self.rows.is_full();
+        if let Some(retractions) = &mut self.retractions {
+            // Writing the retractions first moves the retraction of this diff pair ahead of
+            // the insertions buffered before it. A retraction written ahead of the insertion
+            // it retracts leaves that row in the table, so the two must not share a flush.
+            // They share a key, so it suffices to flush whenever the key repeats.
+            must_flush |= retractions.is_full() || self.last_key == *key;
+            self.last_key.clone_from(key);
+        }
+        let written = if must_flush {
+            self.flush(writer).await?
+        } else {
+            0
+        };
+
+        if let Some(before) = &diff_pair.before {
+            let retractions = self.retractions.as_mut().unwrap_or(&mut self.rows);
+            retractions.push(before, -1, ts)?;
+        }
+        if let Some(after) = &diff_pair.after {
+            self.rows.push(after, 1, ts)?;
+        }
+        Ok(written)
+    }
+
+    /// Writes the buffered rows to `writer`, returning how many there were.
+    async fn flush(&mut self, writer: &mut Box<dyn IcebergWriter>) -> anyhow::Result<u64> {
+        let mut written = 0;
+        if let Some(retractions) = &mut self.retractions {
+            written += retractions.flush(writer).await?;
+        }
+        written += self.rows.flush(writer).await?;
+        Ok(written)
+    }
+}
+
+/// The rows buffered for one [`RecordBatch`], in the order they were pushed.
+struct RowBatch {
+    /// Schema of the row data alone, without the columns [`Self::flush`] appends.
+    row_schema: Arc<ArrowSchema>,
+    /// Schema of the produced batch: the row columns, then a diff column, then a timestamp
+    /// column if `timestamps` is tracked.
+    batch_schema: Arc<ArrowSchema>,
+    /// `None` while no rows are buffered, so that an idle sink holds no column buffers.
+    rows: Option<ArrowBuilder>,
+    /// Per buffered row, -1 for a retraction and +1 for an insertion.
+    diffs: Vec<i32>,
+    /// Per buffered row, the timestamp of its diff pair. `None` if `batch_schema` has no
+    /// timestamp column.
+    timestamps: Option<Vec<i64>>,
+}
+
+impl RowBatch {
+    fn push(&mut self, row: &Row, diff: i32, ts: Timestamp) -> anyhow::Result<()> {
+        let rows = match &mut self.rows {
+            Some(rows) => rows,
+            None => self.rows.insert(
+                // A batch may end up with a single row, so the array builders start empty
+                // and grow with it. Preallocating `MAX_BUFFERED_ROWS` items was not
+                // measurably faster for full batches.
+                ArrowBuilder::new_with_schema(
+                    Arc::clone(&self.row_schema),
+                    0,
+                    DEFAULT_ARRAY_BUILDER_DATA_CAPACITY,
+                )
+                .context("Failed to create builder")?,
+            ),
+        };
+        rows.add_row(row)
+            .context("failed to convert row to recordbatch")?;
+        self.diffs.push(diff);
+        if let Some(timestamps) = &mut self.timestamps {
+            timestamps.push(i64::try_from(u64::from(ts)).unwrap_or(i64::MAX));
+        }
+        Ok(())
+    }
+
+    /// Whether the buffered rows should be written out before buffering more.
+    fn is_full(&mut self) -> bool {
+        let Some(rows) = &mut self.rows else {
+            return false;
+        };
+        self.diffs.len() >= MAX_BUFFERED_ROWS || rows.buffered_bytes() >= MAX_BUFFERED_BYTES
+    }
+
+    /// Writes the buffered rows to `writer` as one batch, returning how many there were.
+    async fn flush(&mut self, writer: &mut Box<dyn IcebergWriter>) -> anyhow::Result<u64> {
+        let Some(rows) = self.rows.take() else {
+            return Ok(0);
+        };
+        let batch = rows
+            .to_record_batch()
+            .context("Failed to create record batch")?;
+
+        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
+        columns.push(Arc::new(Int32Array::from(std::mem::take(&mut self.diffs))));
+        if let Some(timestamps) = &mut self.timestamps {
+            columns.push(Arc::new(Int64Array::from(std::mem::take(timestamps))));
+        }
+        let batch = RecordBatch::try_new(Arc::clone(&self.batch_schema), columns)
+            .context("Failed to append envelope columns to record batch")?;
+
+        let num_rows = u64::cast_from(batch.num_rows());
+        writer
+            .write(batch)
+            .await
+            .context("failed to write recordbatch")?;
+        Ok(num_rows)
+    }
 }
 
 struct UpsertEnvelopeHandler {
@@ -239,9 +401,7 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
         materialize_arrow_schema: &Arc<ArrowSchema>,
     ) -> anyhow::Result<Self> {
         let Some((_, equality_indices)) = &connection.key_desc_and_indices else {
-            return Err(anyhow::anyhow!(
-                "Iceberg sink requires key columns for equality deletes"
-            ));
+            return Err(StallingError::MissingKey.into());
         };
 
         let equality_ids = equality_ids_for_indices(
@@ -356,42 +516,18 @@ impl EnvelopeHandler for UpsertEnvelopeHandler {
 
     /// The `__op` column indicates whether each row is an insert (+1) or delete (-1),
     /// which the DeltaWriter uses to generate the appropriate Iceberg data/delete files.
-    fn row_to_batch(
-        &self,
-        diff_pair: DiffPair<Row>,
-        _ts: Timestamp,
-    ) -> anyhow::Result<RecordBatch> {
-        let mut builder = ArrowBuilder::new_with_schema(
+    fn new_row_batch(&self) -> RowBatchBuilder {
+        RowBatchBuilder::new(
             Arc::clone(&self.ctx.arrow_schema),
-            DEFAULT_ARRAY_BUILDER_ITEM_CAPACITY,
-            DEFAULT_ARRAY_BUILDER_DATA_CAPACITY,
+            Arc::clone(&self.schema_with_op),
+            false,
+            // The DeltaWriter hands each run of equal ops to its data or delete writers as a
+            // slice of the batch. A slice of a list or map column still references the
+            // elements of all rows of the batch, and the data writer counts the NaNs among
+            // all of them into the file's metrics, once per slice. Updates alternate ops,
+            // so only a batch of their own gives the retractions runs longer than a row.
+            true,
         )
-        .context("Failed to create builder")?;
-
-        let mut op_values = Vec::new();
-
-        if let Some(before) = diff_pair.before {
-            builder
-                .add_row(&before)
-                .context("Failed to add delete row to builder")?;
-            op_values.push(-1i32);
-        }
-        if let Some(after) = diff_pair.after {
-            builder
-                .add_row(&after)
-                .context("Failed to add insert row to builder")?;
-            op_values.push(1i32);
-        }
-
-        let batch = builder
-            .to_record_batch()
-            .context("Failed to create record batch")?;
-
-        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-        columns.push(Arc::new(Int32Array::from(op_values)));
-
-        RecordBatch::try_new(Arc::clone(&self.schema_with_op), columns)
-            .context("Failed to create batch with op column")
     }
 }
 
@@ -444,41 +580,13 @@ impl EnvelopeHandler for AppendEnvelopeHandler {
 
     /// Every change is written as a plain data row: the `before` half (if present) gets
     /// `_mz_diff = -1` and the `after` half gets `_mz_diff = +1`. Both carry the same `_mz_timestamp`.
-    fn row_to_batch(&self, diff_pair: DiffPair<Row>, ts: Timestamp) -> anyhow::Result<RecordBatch> {
-        let mut builder = ArrowBuilder::new_with_schema(
+    fn new_row_batch(&self) -> RowBatchBuilder {
+        RowBatchBuilder::new(
             Arc::clone(&self.user_schema_for_append),
-            DEFAULT_ARRAY_BUILDER_ITEM_CAPACITY,
-            DEFAULT_ARRAY_BUILDER_DATA_CAPACITY,
+            Arc::clone(&self.ctx.arrow_schema),
+            true,
+            false,
         )
-        .context("Failed to create builder")?;
-
-        let mut diff_values: Vec<i32> = Vec::new();
-        let ts_i64 = i64::try_from(u64::from(ts)).unwrap_or(i64::MAX);
-
-        if let Some(before) = diff_pair.before {
-            builder
-                .add_row(&before)
-                .context("Failed to add before row to builder")?;
-            diff_values.push(-1i32);
-        }
-        if let Some(after) = diff_pair.after {
-            builder
-                .add_row(&after)
-                .context("Failed to add after row to builder")?;
-            diff_values.push(1i32);
-        }
-
-        let n = diff_values.len();
-        let batch = builder
-            .to_record_batch()
-            .context("Failed to create record batch")?;
-
-        let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
-        columns.push(Arc::new(Int32Array::from(diff_values)));
-        columns.push(Arc::new(Int64Array::from(vec![ts_i64; n])));
-
-        RecordBatch::try_new(Arc::clone(&self.ctx.arrow_schema), columns)
-            .context("Failed to create append record batch")
     }
 }
 
@@ -880,7 +988,7 @@ async fn try_commit_batch(
     let mut snapshots: Vec<_> = table.metadata().snapshots().cloned().collect();
     let last = match retrieve_upper_from_snapshots(&mut snapshots) {
         Ok(last) => last,
-        Err(e) => return (table, RetryResult::RetryableErr(anyhow!(e))),
+        Err(e) => return (table, RetryResult::RetryableErr(e.into())),
     };
     if let Some((last_frontier, last_id, last_version)) = last {
         // Just in case the sink was recreated, check both sink ID and version to see if it was us.
@@ -901,14 +1009,14 @@ async fn try_commit_batch(
             // We've been superseded by a new version of the sink.
             return (
                 table,
-                RetryResult::FatalErr(anyhow!(
-                    "Iceberg table '{}' has been modified by another writer \
-                    with version {}. Current sink version: {}. \
-                    Frontiers may be out of sync, aborting to avoid data loss.",
-                    conn_table,
-                    last_version,
-                    sink_version,
-                )),
+                RetryResult::FatalErr(
+                    StallingError::FencedAtCommit {
+                        table: conn_table.to_string(),
+                        writer_version: last_version,
+                        sink_version,
+                    }
+                    .into(),
+                ),
             );
         }
 
@@ -970,8 +1078,10 @@ async fn try_commit_batch(
     }
 }
 
-/// Whether the sink can write into a table that already carries `current`,
-/// where `expected` is the schema the sink would create today.
+/// Why the sink can't write into a table that already carries `current`,
+/// where `expected` is the schema the sink would create today, or `None` if it
+/// can. The reason names one field, so it stays short however wide the schema
+/// is.
 ///
 /// Names and nullability have to match. Types have to match too,
 /// except that a column may be `fixed[16]` where `expected` has `string`. Uuid
@@ -987,34 +1097,169 @@ async fn try_commit_batch(
 /// Field IDs are not checked as Materialize may generate them differently than
 /// the catalog (i.e., DFS vs BFS for nested types), which could result in
 /// failures on sink restart.
-fn is_compatible(current: &Schema, expected: &Schema) -> bool {
-    struct_is_compatible(current.as_struct(), expected.as_struct())
+fn schema_mismatch(current: &Schema, expected: &Schema) -> Option<String> {
+    struct_mismatch(None, current.as_struct(), expected.as_struct())
 }
 
-fn struct_is_compatible(current: &StructType, expected: &StructType) -> bool {
-    current.fields().len() == expected.fields().len()
-        && std::iter::zip(current.fields(), expected.fields())
-            .all(|(c, e)| field_is_compatible(c, e))
+fn struct_mismatch(
+    parent: Option<&str>,
+    current: &StructType,
+    expected: &StructType,
+) -> Option<String> {
+    let (current, expected) = (current.fields(), expected.fields());
+    // An added or removed field shifts every later position, so name it before
+    // comparing by position.
+    let names = |fields: &[NestedFieldRef]| -> BTreeSet<String> {
+        fields.iter().map(|field| field.name.clone()).collect()
+    };
+    let (current_names, expected_names) = (names(current), names(expected));
+    if let Some(missing) = expected
+        .iter()
+        .find(|field| !current_names.contains(&field.name))
+    {
+        return Some(format!(
+            "the table is missing `{}`",
+            field_path(parent, &missing.name)
+        ));
+    }
+    if let Some(extra) = current
+        .iter()
+        .find(|field| !expected_names.contains(&field.name))
+    {
+        return Some(format!(
+            "the table has an extra field `{}`",
+            field_path(parent, &extra.name)
+        ));
+    }
+    // Both sides hold the same names, and `Schema::build` rejects duplicates, so
+    // they have the same length.
+    std::iter::zip(current, expected).find_map(|(current_field, expected_field)| {
+        field_mismatch(parent, current_field, expected_field)
+    })
 }
 
-fn field_is_compatible(current: &NestedField, expected: &NestedField) -> bool {
-    current.name == expected.name
-        && current.required == expected.required
-        && match (&*current.field_type, &*expected.field_type) {
-            // A uuid column written before uuids became strings.
-            (Type::Primitive(PrimitiveType::Fixed(16)), Type::Primitive(PrimitiveType::String)) => {
-                true
-            }
-            (Type::Struct(c), Type::Struct(e)) => struct_is_compatible(c, e),
-            (Type::List(c), Type::List(e)) => {
-                field_is_compatible(&c.element_field, &e.element_field)
-            }
-            (Type::Map(c), Type::Map(e)) => {
-                field_is_compatible(&c.key_field, &e.key_field)
-                    && field_is_compatible(&c.value_field, &e.value_field)
-            }
-            (c, e) => c == e,
+fn field_mismatch(
+    parent: Option<&str>,
+    current: &NestedField,
+    expected: &NestedField,
+) -> Option<String> {
+    let path = field_path(parent, &expected.name);
+    if current.name != expected.name {
+        return Some(format!(
+            "the table has `{}` where `{path}` is expected",
+            field_path(parent, &current.name)
+        ));
+    }
+    if current.required != expected.required {
+        let nullability = |required| if required { "required" } else { "optional" };
+        return Some(format!(
+            "`{path}` is {} in the table but {} in the sink",
+            nullability(current.required),
+            nullability(expected.required)
+        ));
+    }
+    match (&*current.field_type, &*expected.field_type) {
+        // A uuid column written before uuids became strings.
+        (Type::Primitive(PrimitiveType::Fixed(16)), Type::Primitive(PrimitiveType::String)) => None,
+        (Type::Struct(current_struct), Type::Struct(expected_struct)) => {
+            struct_mismatch(Some(&path), current_struct, expected_struct)
         }
+        (Type::List(current_list), Type::List(expected_list)) => field_mismatch(
+            Some(&path),
+            &current_list.element_field,
+            &expected_list.element_field,
+        ),
+        (Type::Map(current_map), Type::Map(expected_map)) => {
+            let parent = Some(path.as_str());
+            field_mismatch(parent, &current_map.key_field, &expected_map.key_field).or_else(|| {
+                field_mismatch(parent, &current_map.value_field, &expected_map.value_field)
+            })
+        }
+        (current_type, expected_type) if current_type == expected_type => None,
+        (current_type, expected_type) => Some(format!(
+            "`{path}` has type {} in the table but {} in the sink",
+            type_name(current_type),
+            type_name(expected_type)
+        )),
+    }
+}
+
+fn field_path(parent: Option<&str>, name: &str) -> String {
+    match parent {
+        Some(parent) => format!("{parent}.{name}"),
+        None => name.to_string(),
+    }
+}
+
+/// A primitive's full name, but only the kind of a nested type, whose full
+/// name would spell out its whole subtree.
+fn type_name(ty: &Type) -> String {
+    match ty {
+        Type::Primitive(primitive) => primitive.to_string(),
+        Type::Struct(_) => "struct".to_string(),
+        Type::List(_) => "list".to_string(),
+        Type::Map(_) => "map".to_string(),
+    }
+}
+
+/// An error a restart cannot clear, so the sink stalls without restarting until a user intervenes.
+#[derive(Debug, thiserror::Error)]
+enum StallingError {
+    #[error("Iceberg table '{table_name}' schema does not match expected schema: {mismatch}")]
+    SchemaMismatch {
+        table_name: String,
+        mismatch: String,
+    },
+    #[error("{0}")]
+    Overcompacted(String),
+    #[error(
+        "Fenced off by newer sink version: resume_version {resume_version}, sink_version {sink_version}"
+    )]
+    FencedAtStartup {
+        resume_version: u64,
+        sink_version: u64,
+    },
+    #[error(
+        "Iceberg table '{table}' has been modified by another writer with version \
+         {writer_version}. Current sink version: {sink_version}. Frontiers may be out of sync, \
+         aborting to avoid data loss."
+    )]
+    FencedAtCommit {
+        table: String,
+        writer_version: u64,
+        sink_version: u64,
+    },
+    #[error(
+        "Iceberg table is in an inconsistent state: snapshot {snapshot_id} has operation \
+         '{operation}' but is missing 'mz-frontier' property. Schema or partition spec evolution \
+         is not supported."
+    )]
+    MissingFrontier { snapshot_id: i64, operation: String },
+    #[error("Failed to parse {property} from snapshot properties")]
+    InvalidSnapshotProperty {
+        property: &'static str,
+        #[source]
+        source: anyhow::Error,
+    },
+    #[error(transparent)]
+    InvalidSchema(anyhow::Error),
+    #[error("Iceberg sink requires key columns for equality deletes")]
+    MissingKey,
+}
+
+/// The status an operator reports for `error`.
+fn error_status(error: &anyhow::Error) -> HealthStatusMessage {
+    let message = format!("{}", error.display_with_causes());
+    let update = if error.is::<StallingError>() {
+        HealthStatusUpdate::suspending(message, None)
+    } else {
+        HealthStatusUpdate::halting(message, None)
+    };
+    HealthStatusMessage {
+        id: None,
+        update,
+        namespace: StatusNamespace::Iceberg,
+    }
 }
 
 /// Load an existing Iceberg table or create it if it doesn't exist.
@@ -1033,14 +1278,12 @@ async fn load_or_create_table(
             // Table exists, return it
             // TODO: Add proper schema evolution/validation to ensure compatibility
             let current_schema = table.metadata().current_schema();
-            if !is_compatible(current_schema, schema) {
-                anyhow::bail!(
-                    "Iceberg table '{}' schema does not match expected schema. \
-                     Current schema: {:?}, expected schema: {:?}",
+            if let Some(mismatch) = schema_mismatch(current_schema, schema) {
+                return Err(StallingError::SchemaMismatch {
                     table_name,
-                    current_schema,
-                    schema
-                );
+                    mismatch,
+                }
+                .into());
             }
             Ok(table)
         }
@@ -1086,7 +1329,16 @@ async fn load_or_create_table(
 /// The input slice will be sorted by sequence number in descending order.
 fn retrieve_upper_from_snapshots(
     snapshots: &mut [Arc<Snapshot>],
-) -> anyhow::Result<Option<(Antichain<Timestamp>, GlobalId, u64)>> {
+) -> Result<Option<(Antichain<Timestamp>, GlobalId, u64)>, StallingError> {
+    fn invalid_property<E: Into<anyhow::Error>>(
+        property: &'static str,
+    ) -> impl FnOnce(E) -> StallingError {
+        move |source| StallingError::InvalidSnapshotProperty {
+            property,
+            source: source.into(),
+        }
+    }
+
     snapshots.sort_by(|a, b| Ord::cmp(&b.sequence_number(), &a.sequence_number()));
 
     for snapshot in snapshots {
@@ -1096,17 +1348,17 @@ fn retrieve_upper_from_snapshots(
             props.get("mz-sink-id"),
             props.get("mz-sink-version"),
         ) {
-            let frontier: Vec<Timestamp> = serde_json::from_str(frontier_json)
-                .context("Failed to deserialize frontier from snapshot properties")?;
+            let frontier: Vec<Timestamp> =
+                serde_json::from_str(frontier_json).map_err(invalid_property("mz-frontier"))?;
             let frontier = Antichain::from_iter(frontier);
 
             let sink_id = sink_id_str
                 .parse::<GlobalId>()
-                .context("Failed to parse mz-sink-id from snapshot properties")?;
+                .map_err(invalid_property("mz-sink-id"))?;
 
             let sink_version = sink_version_str
                 .parse::<u64>()
-                .context("Failed to parse mz-sink-version from snapshot properties")?;
+                .map_err(invalid_property("mz-sink-version"))?;
 
             return Ok(Some((frontier, sink_id, sink_version)));
         }
@@ -1115,11 +1367,10 @@ fn retrieve_upper_from_snapshots(
             // right now other than assume they will be the only operation writing "replace" operations.
             // That means if we find a snapshot with some other operation, but no mz-frontier, we are in an
             // inconsistent state and have to error out.
-            anyhow::bail!(
-                "Iceberg table is in an inconsistent state: snapshot {} has operation '{}' but is missing 'mz-frontier' property. Schema or partition spec evolution is not supported.",
-                snapshot.snapshot_id(),
-                snapshot.summary().operation.as_str(),
-            );
+            return Err(StallingError::MissingFrontier {
+                snapshot_id: snapshot.snapshot_id(),
+                operation: snapshot.summary().operation.as_str().to_string(),
+            });
         }
     }
 
@@ -1258,6 +1509,10 @@ fn mint_batch_descriptions<'scope>(
                 return Ok(());
             }
 
+            fail::fail_point!("iceberg_sink_creation_error", |_| Err(anyhow::anyhow!(
+                "synthetic error"
+            )));
+
             let table_ident = TableIdent::new(
                 NamespaceIdent::new(connection.namespace.clone()),
                 connection.table.clone(),
@@ -1313,19 +1568,23 @@ fn mint_batch_descriptions<'scope>(
                 PartialOrder::less_than(&resume_upper, &as_of);
 
             if overcompacted {
-                let err = format!(
-                    "{name_for_error}: input compacted past resume upper: as_of {}, resume_upper: {}",
-                    as_of.pretty(),
-                    resume_upper.pretty()
+                // The resume upper is read from the table's snapshots regardless of which
+                // sink wrote them, so recreating the sink against the same table fails again.
+                let err = super::overcompacted_error(
+                    &name_for_error,
+                    &as_of,
+                    &resume_upper,
+                    "drop the Iceberg table and recreate the sink",
                 );
-                // This would normally be an assertion but because it can happen after a
-                // Materialize backup/restore we log an error so that it appears on Sentry but
-                // leaves the rest of the objects in the cluster unaffected.
-                return Err(anyhow::anyhow!("{err}"));
+                return Err(StallingError::Overcompacted(err).into());
             };
 
             if resume_version > sink_version {
-                anyhow::bail!("Fenced off by newer sink version: resume_version {}, sink_version {}", resume_version, sink_version);
+                return Err(StallingError::FencedAtStartup {
+                    resume_version,
+                    sink_version,
+                }
+                .into());
             }
 
             let mut initialized = false;
@@ -1487,11 +1746,7 @@ fn mint_batch_descriptions<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Iceberg,
-    });
+    let statuses = errors.map(|error| error_status(&error));
     (
         batch_desc_stream,
         table_ready_stream,
@@ -1705,7 +1960,8 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                         materialize_arrow_schema.as_ref(),
                         current_schema.as_ref(),
                     )
-                    .context("Failed to merge Materialize metadata into Iceberg schema")?,
+                    .context("Failed to merge Materialize metadata into Iceberg schema")
+                    .map_err(StallingError::InvalidSchema)?,
                 );
 
                 // A catalog that manages where data files live advertises it through
@@ -1750,13 +2006,16 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                     writer_properties,
                 };
                 let handler = H::new(ctx, &connection, &materialize_arrow_schema)?;
+                // Empty between `write_rows` calls.
+                let mut row_batch = handler.new_row_batch();
                 let mut pk_warner =
                     (!key_is_synthetic).then(|| PkViolationWarner::new(sink_id, from_id));
 
                 // Rows can arrive before their batch description due to dataflow parallelism.
                 // Stash them until we know which batch they belong to.
                 // Keyed by the lower bound (per arrangement batch) of the rows.
-                let mut stashed_rows: VecDeque<ArcBatch<OrdValBatch<_>>> = VecDeque::new();
+                let mut stashed_rows: VecDeque<Span<Timestamp, ArcBatch<OrdValBatch<_>>>> =
+                    VecDeque::new();
 
                 // Track batches currently being written. When a row arrives, we check if it belongs
                 // to an in-flight batch. When frontiers advance to a batch's upper, we close the
@@ -1860,7 +2119,10 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                     }
 
                     metrics.stashed_rows.set(u64::cast_from(
-                        stashed_rows.iter().map(|rows| rows.len()).sum::<usize>(),
+                        stashed_rows
+                            .iter()
+                            .map(|rows| rows.inner.as_ref().map_or(0, |b| b.len()))
+                            .sum::<usize>(),
                     ));
 
                     // Operator Recipe Steps 2-4: Consult frontiers. Plan work. Do all the work.
@@ -1870,10 +2132,14 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                     let mut staged_messages_since_flush: u64 = 0;
 
                     // How to write rows from a(n arrangement) batch into a(n Iceberg) batch.
-                    let write_rows = async |rows: &OrdValBatch<_>,
+                    let write_rows = async |rows: &Span<Timestamp, ArcBatch<OrdValBatch<_>>>,
                                             (lower, upper): BatchDescription,
                                             batch_writer: &mut Box<dyn IcebergWriter>|
                            -> Result<(), anyhow::Error> {
+                        // A span with no updates has no rows to write.
+                        let Some(rows) = &rows.inner else {
+                            return Ok(());
+                        };
                         for_each_diff_pair_async(
                             rows,
                             Some(lower),
@@ -1883,15 +2149,8 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                                     warner.observe(key, time);
                                 }
 
-                                let record_batch = handler
-                                    .row_to_batch(diff_pair, time)
-                                    .context("failed to convert row to recordbatch")?;
                                 staged_messages_since_flush +=
-                                    u64::cast_from(record_batch.num_rows());
-                                batch_writer
-                                    .write(record_batch)
-                                    .await
-                                    .context("failed to write recordbatch")?;
+                                    row_batch.push(key, diff_pair, time, batch_writer).await?;
                                 if staged_messages_since_flush >= 10_000 {
                                     statistics.inc_messages_staged_by(staged_messages_since_flush);
                                     staged_messages_since_flush = 0;
@@ -1900,6 +2159,10 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                             },
                         )
                         .await?;
+                        // The next rows may belong to another writer, and the caller may
+                        // close this one as soon as we return. The next span may also repeat
+                        // keys of this one, which `push` expects consecutively.
+                        staged_messages_since_flush += row_batch.flush(batch_writer).await?;
                         // Flush after each batch so the final `(key, time)` group of the walk is
                         // resolved immediately — a PK violation in the last group is otherwise held
                         // until more data arrives or the operator shuts down.
@@ -1966,18 +2229,17 @@ fn write_data_files<'scope, H: EnvelopeHandler + 'static>(
                         statistics.inc_messages_staged_by(staged_messages_since_flush);
                     }
                     metrics.stashed_rows.set(u64::cast_from(
-                        stashed_rows.iter().map(|rows| rows.len()).sum::<usize>(),
+                        stashed_rows
+                            .iter()
+                            .map(|rows| rows.inner.as_ref().map_or(0, |b| b.len()))
+                            .sum::<usize>(),
                     ));
                 }
                 Ok(())
             })
         });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Iceberg,
-    });
+    let statuses = errors.map(|error| error_status(&error));
     (output_stream, statuses, button.press_on_drop())
 }
 
@@ -1997,7 +2259,7 @@ type BatchDescription = (Antichain<Timestamp>, Antichain<Timestamp>);
 /// are in order and non-overlapping.
 async fn with_ready_batches<L: Layout, W, Write, Close>(
     input_frontier: Antichain<Timestamp>,
-    input_batches: &mut VecDeque<ArcBatch<OrdValBatch<L>>>,
+    input_batches: &mut VecDeque<Span<Timestamp, ArcBatch<OrdValBatch<L>>>>,
     output_frontier: Antichain<Timestamp>,
     output_batches: &mut VecDeque<(BatchDescription, W)>,
     mut write_rows: Write,
@@ -2005,7 +2267,11 @@ async fn with_ready_batches<L: Layout, W, Write, Close>(
 ) -> Result<(), anyhow::Error>
 where
     L::TimeContainer: BatchContainer<Owned = Timestamp>,
-    Write: AsyncFnMut(&OrdValBatch<L>, BatchDescription, &mut W) -> Result<(), anyhow::Error>,
+    Write: AsyncFnMut(
+        &Span<Timestamp, ArcBatch<OrdValBatch<L>>>,
+        BatchDescription,
+        &mut W,
+    ) -> Result<(), anyhow::Error>,
     Close: AsyncFnMut(BatchDescription, &mut W) -> Result<(), anyhow::Error>,
 {
     loop {
@@ -2083,6 +2349,25 @@ mod tests {
     use mz_storage_types::sinks::ICEBERG_UINT64_DECIMAL_PRECISION;
 
     use super::*;
+
+    #[mz_ore::test]
+    fn error_status_suspends_only_stalling_errors() {
+        use crate::healthcheck::StallAction;
+
+        let wrapped = Err::<(), anyhow::Error>(StallingError::MissingKey.into())
+            .context("failed to commit batch")
+            .unwrap_err();
+        assert_eq!(
+            error_status(&wrapped).update.stall_action(),
+            StallAction::Suspend
+        );
+        assert_eq!(
+            error_status(&anyhow!("catalog unreachable"))
+                .update
+                .stall_action(),
+            StallAction::Restart
+        );
+    }
 
     /// The URI a data file is committed under, as the manifest records it.
     fn manifest_uri(configured_path: Option<&str>, location: &str) -> String {
@@ -2298,7 +2583,7 @@ mod tests {
     /// A table created before uuid columns became strings holds `fixed[16]` and
     /// must stay writable, while any other difference is still a mismatch.
     #[mz_ore::test]
-    fn test_is_compatible_accepts_legacy_uuid() {
+    fn test_schema_mismatch_accepts_legacy_uuid() {
         let desc = mz_repr::RelationDesc::builder()
             .with_column("id", SqlScalarType::Int32.nullable(false))
             .with_column("u", SqlScalarType::Uuid.nullable(true))
@@ -2306,32 +2591,32 @@ mod tests {
         let (_, expected) =
             relation_desc_to_iceberg_schema(&desc).expect("schema conversion should succeed");
 
-        assert!(is_compatible(&expected, &expected));
+        assert_eq!(schema_mismatch(&expected, &expected), None);
 
         // The halt this tolerance exists to prevent.
         let legacy = with_field_type(&expected, "u", Type::Primitive(PrimitiveType::Fixed(16)));
-        assert!(is_compatible(&legacy, &expected));
+        assert_eq!(schema_mismatch(&legacy, &expected), None);
 
         // Only that direction: nothing produces a string column where the sink
         // derives fixed binary.
-        assert!(!is_compatible(&expected, &legacy));
+        assert!(schema_mismatch(&expected, &legacy).is_some());
 
         // An unrelated type difference is still a mismatch.
         let wrong_type = with_field_type(&expected, "u", Type::Primitive(PrimitiveType::Long));
-        assert!(!is_compatible(&wrong_type, &expected));
+        assert!(schema_mismatch(&wrong_type, &expected).is_some());
 
         // So is a missing column.
         let truncated = Schema::builder()
             .with_fields(expected.as_struct().fields().iter().take(1).cloned())
             .build()
             .expect("valid schema");
-        assert!(!is_compatible(&truncated, &expected));
+        assert!(schema_mismatch(&truncated, &expected).is_some());
     }
 
     /// The tolerance reaches a uuid nested inside a list, which the type
     /// overrides remap just like a top-level column.
     #[mz_ore::test]
-    fn test_is_compatible_accepts_legacy_uuid_in_list() {
+    fn test_schema_mismatch_accepts_legacy_uuid_in_list() {
         let desc = mz_repr::RelationDesc::builder()
             .with_column("id", SqlScalarType::Int32.nullable(false))
             .with_column(
@@ -2364,7 +2649,7 @@ mod tests {
             }),
         );
 
-        assert!(is_compatible(&legacy, &expected));
+        assert_eq!(schema_mismatch(&legacy, &expected), None);
     }
 
     /// Rebuilds `schema` with the field ids a Java-based REST catalog (Polaris,
@@ -2487,7 +2772,7 @@ mod tests {
     /// case because `_mz_diff` and `_mz_timestamp` are appended. Flat relations
     /// pass only because the two numberings coincide.
     #[mz_ore::test]
-    fn test_is_compatible_accepts_catalog_assigned_field_ids() {
+    fn test_schema_mismatch_accepts_catalog_assigned_field_ids() {
         let desc = mz_repr::RelationDesc::builder()
             .with_column("id", SqlScalarType::Int64.nullable(true))
             .with_column(
@@ -2518,14 +2803,14 @@ mod tests {
 
         // Renumbering must not hide a real difference: a top-level type ...
         let wrong_type = with_field_type(&catalog, "w", Type::Primitive(PrimitiveType::String));
-        assert!(!is_compatible(&wrong_type, &expected));
+        assert!(schema_mismatch(&wrong_type, &expected).is_some());
         // ... a type nested inside the array ...
         let wrong_element =
             with_array_element_type(&catalog, "a", Type::Primitive(PrimitiveType::String));
-        assert!(!is_compatible(&wrong_element, &expected));
+        assert!(schema_mismatch(&wrong_element, &expected).is_some());
         // ... or nullability.
         let wrong_required = with_field_required(&catalog, "w", true);
-        assert!(!is_compatible(&wrong_required, &expected));
+        assert!(schema_mismatch(&wrong_required, &expected).is_some());
 
         // A flat relation gets identical ids under both schemes, which is why
         // such sinks never hit this.
@@ -2535,16 +2820,111 @@ mod tests {
             .finish();
         let (_, flat_expected) =
             relation_desc_to_iceberg_schema(&flat).expect("schema conversion should succeed");
-        assert!(is_compatible(
-            &with_catalog_field_ids(&flat_expected),
-            &flat_expected
-        ));
+        assert_eq!(
+            schema_mismatch(&with_catalog_field_ids(&flat_expected), &flat_expected),
+            None
+        );
 
         // The table the catalog created differs from the expected schema only
         // in ids, and the sink must accept it.
-        assert!(
-            is_compatible(&catalog, &expected),
+        assert_eq!(
+            schema_mismatch(&catalog, &expected),
+            None,
             "a table that differs from the expected schema only in field ids must be accepted"
+        );
+    }
+
+    #[mz_ore::test]
+    fn test_schema_mismatch_names_the_first_differing_field() {
+        let desc = mz_repr::RelationDesc::builder()
+            .with_column("id", SqlScalarType::Int64.nullable(true))
+            .with_column(
+                "a",
+                SqlScalarType::Array(Box::new(SqlScalarType::Int64)).nullable(true),
+            )
+            .with_column("w", SqlScalarType::Int64.nullable(true))
+            .finish();
+        let (_, expected) =
+            relation_desc_to_iceberg_schema(&desc).expect("schema conversion should succeed");
+
+        let wrong_type = with_field_type(&expected, "w", Type::Primitive(PrimitiveType::String));
+        assert_eq!(
+            schema_mismatch(&wrong_type, &expected).as_deref(),
+            Some("`w` has type string in the table but long in the sink")
+        );
+
+        let wrong_element =
+            with_array_element_type(&expected, "a", Type::Primitive(PrimitiveType::String));
+        let mismatch = schema_mismatch(&wrong_element, &expected).expect("schemas differ");
+        assert!(
+            mismatch.starts_with("`a.")
+                && mismatch.ends_with("has type string in the table but long in the sink"),
+            "nested mismatch should name the path into the array: {mismatch}"
+        );
+
+        let wrong_required = with_field_required(&expected, "w", true);
+        assert_eq!(
+            schema_mismatch(&wrong_required, &expected).as_deref(),
+            Some("`w` is required in the table but optional in the sink")
+        );
+
+        let truncated = Schema::builder()
+            .with_fields(expected.as_struct().fields().iter().take(1).cloned())
+            .build()
+            .expect("valid schema");
+        assert_eq!(
+            schema_mismatch(&truncated, &expected).as_deref(),
+            Some("the table is missing `a`")
+        );
+        assert_eq!(
+            schema_mismatch(&expected, &truncated).as_deref(),
+            Some("the table has an extra field `a`")
+        );
+
+        // A table of any width yields one line naming the column, which is what
+        // keeps the sink's status rows small.
+        let mut wide = mz_repr::RelationDesc::builder();
+        for i in 0..500 {
+            wide = wide.with_column(format!("column_{i}"), SqlScalarType::Int64.nullable(true));
+        }
+        let (_, wide_expected) = relation_desc_to_iceberg_schema(&wide.finish())
+            .expect("schema conversion should succeed");
+        let wide_current = with_field_type(
+            &wide_expected,
+            "column_499",
+            Type::Primitive(PrimitiveType::String),
+        );
+        assert_eq!(
+            schema_mismatch(&wide_current, &wide_expected).as_deref(),
+            Some("`column_499` has type string in the table but long in the sink")
+        );
+    }
+
+    #[mz_ore::test]
+    fn test_schema_mismatch_names_an_added_or_removed_field() {
+        let schema = |columns: &[&str]| {
+            let mut desc = mz_repr::RelationDesc::builder();
+            for column in columns {
+                desc = desc.with_column(*column, SqlScalarType::String.nullable(true));
+            }
+            let (_, schema) = relation_desc_to_iceberg_schema(&desc.finish())
+                .expect("schema conversion should succeed");
+            schema
+        };
+        let before = schema(&["name", "address"]);
+        let after = schema(&["id", "name", "address"]);
+
+        assert_eq!(
+            schema_mismatch(&before, &after).as_deref(),
+            Some("the table is missing `id`")
+        );
+        assert_eq!(
+            schema_mismatch(&after, &before).as_deref(),
+            Some("the table has an extra field `id`")
+        );
+        assert_eq!(
+            schema_mismatch(&schema(&["address", "name"]), &before).as_deref(),
+            Some("the table has `address` where `name` is expected")
         );
     }
 
@@ -2677,7 +3057,7 @@ mod tests {
     }
 
     mod with_ready_batches {
-        use differential_dataflow::trace::Batch;
+        use differential_dataflow::trace::Description;
         use differential_dataflow::trace::implementations::Vector;
 
         use super::*;
@@ -2694,11 +3074,12 @@ mod tests {
             (frontier(Some(lower)), frontier(upper))
         }
 
-        /// An input batch with the given bounds. The pairing logic under test
-        /// only looks at bounds, so the batch holds no data.
-        fn input(lower: u64, upper: Option<u64>) -> ArcBatch<TestBatch> {
+        /// An input span with the given bounds. The pairing logic under test
+        /// only looks at bounds, so the span holds no data.
+        fn input(lower: u64, upper: Option<u64>) -> Span<Timestamp, ArcBatch<TestBatch>> {
             let (lower, upper) = span(lower, upper);
-            ArcBatch(Arc::new(TestBatch::empty(lower, upper)))
+            let since = Antichain::from_elem(Timestamp::MIN);
+            Span::new(Description::new(lower, upper, since), None)
         }
 
         #[derive(Debug, PartialEq)]
@@ -2712,7 +3093,7 @@ mod tests {
         /// sequence of calls it made.
         async fn run(
             input_frontier: Antichain<Timestamp>,
-            input_batches: &mut VecDeque<ArcBatch<TestBatch>>,
+            input_batches: &mut VecDeque<Span<Timestamp, ArcBatch<TestBatch>>>,
             output_frontier: Antichain<Timestamp>,
             output_batches: &mut VecDeque<(BatchDescription, ())>,
         ) -> Vec<Call> {
@@ -2722,7 +3103,7 @@ mod tests {
                 input_batches,
                 output_frontier,
                 output_batches,
-                async |rows: &TestBatch, desc, _writer: &mut ()| {
+                async |rows: &Span<Timestamp, ArcBatch<TestBatch>>, desc, _writer: &mut ()| {
                     let bounds = (rows.lower().clone(), rows.upper().clone());
                     calls.borrow_mut().push(Call::Write(bounds, desc));
                     Ok(())
@@ -3172,11 +3553,7 @@ fn commit_to_iceberg<'scope>(
         })
     });
 
-    let statuses = errors.map(|error| HealthStatusMessage {
-        id: None,
-        update: HealthStatusUpdate::halting(format!("{}", error.display_with_causes()), None),
-        namespace: StatusNamespace::Iceberg,
-    });
+    let statuses = errors.map(|error| error_status(&error));
 
     (statuses, button.press_on_drop())
 }
@@ -3251,15 +3628,9 @@ impl<'scope> SinkRender<'scope> for IcebergSinkConnection {
             })() {
                 Ok(schemas) => schemas,
                 Err(err) => {
-                    let error_stream = std::iter::once(HealthStatusMessage {
-                        id: None,
-                        update: HealthStatusUpdate::halting(
-                            format!("{}", err.display_with_causes()),
-                            None,
-                        ),
-                        namespace: StatusNamespace::Iceberg,
-                    })
-                    .to_stream(scope);
+                    // The schemas depend only on the sink's definition.
+                    let err = StallingError::InvalidSchema(err).into();
+                    let error_stream = std::iter::once(error_status(&err)).to_stream(scope);
                     return (error_stream, vec![]);
                 }
             };

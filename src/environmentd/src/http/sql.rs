@@ -21,6 +21,7 @@ use axum::extract::{State, WebSocketUpgrade};
 use axum::response::IntoResponse;
 use axum::{Extension, Json};
 use futures::Future;
+use futures::SinkExt;
 use futures::future::BoxFuture;
 
 use http::StatusCode;
@@ -34,6 +35,7 @@ use mz_adapter::{
 };
 use mz_auth::password::Password;
 use mz_catalog::memory::objects::{Cluster, ClusterReplica};
+use mz_frontegg_auth::AuthSessionHandle;
 use mz_interchange::encode::TypedDatum;
 use mz_interchange::json::{JsonNumberPolicy, ToJson};
 use mz_ore::cast::CastFrom;
@@ -415,6 +417,19 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
                 let _ = send_ws_response(&mut ws, WebSocketResponse::Error(err.into())).await;
                 return;
             },
+            // A Frontegg session expires when a refresh fails, for example because the user lost
+            // database access. Without this the socket keeps running SQL with the privileges the
+            // last successful refresh granted.
+            _ = frontegg_session_expired(&mut client.frontegg_session) => {
+                client.client.terminate().await;
+                let _ = ws
+                    .send(Message::Close(Some(CloseFrame {
+                        code: CloseCode::Policy.into(),
+                        reason: "authentication expired".into(),
+                    })))
+                    .await;
+                return;
+            },
             message = ws.recv() => message,
         };
 
@@ -480,6 +495,13 @@ async fn run_ws(state: WsState, user: Option<ExistingUser>, peer_addr: IpAddr, m
     }
 }
 
+async fn frontegg_session_expired(session: &mut Option<AuthSessionHandle>) {
+    match session {
+        Some(session) => session.expired().await,
+        None => std::future::pending().await,
+    }
+}
+
 async fn run_ws_request(
     req: Result<SqlRequest, Error>,
     client: &mut AuthedClient,
@@ -489,11 +511,22 @@ async fn run_ws_request(
     execute_request(client, req, ws).await
 }
 
-/// Sends a single [`WebSocketResponse`] over the provided [`WebSocket`].
+/// Sends a single [`WebSocketResponse`] over the provided [`WebSocket`] and flushes it.
 async fn send_ws_response(ws: &mut WebSocket, resp: WebSocketResponse) -> Result<(), Error> {
+    feed_ws_response(ws, resp).await?;
+    ws.flush().await?;
+
+    Ok(())
+}
+
+/// Queues a single [`WebSocketResponse`] on the provided [`WebSocket`] without flushing it, so
+/// the caller must flush before it waits on anything but the socket.
+///
+/// The queue stays bounded. Once it exceeds tungstenite's `write_buffer_size` it is written to
+/// the socket, and a socket that is not writable makes the next call wait.
+async fn feed_ws_response(ws: &mut WebSocket, resp: WebSocketResponse) -> Result<(), Error> {
     let msg = serde_json::to_string(&resp).unwrap();
-    let msg = Message::Text(msg.into());
-    ws.send(msg).await?;
+    ws.feed(Message::Text(msg.into())).await?;
 
     Ok(())
 }
@@ -1160,7 +1193,7 @@ impl ResultSender for WebSocket {
                                 result_size = result_size.saturating_add(row.byte_len());
                                 let datums = datum_vec.borrow_with(row);
                                 let types = &desc.typ().column_types;
-                                if let Err(e) = send_ws_response(
+                                if let Err(e) = feed_ws_response(
                                     self,
                                     WebSocketResponse::Row(
                                         datums
@@ -1182,6 +1215,12 @@ impl ResultSender for WebSocket {
                                         Some((StatementEndedExecutionReason::Canceled, ctx_extra)),
                                     );
                                 }
+                            }
+                            if let Err(e) = self.flush().await {
+                                return (
+                                    Err(e.into()),
+                                    Some((StatementEndedExecutionReason::Canceled, ctx_extra)),
+                                );
                             }
                         }
                         Some(PeekResponseUnary::Error(err)) => {
@@ -1354,7 +1393,7 @@ async fn stream_ws_peek_rows(
                         ));
                     }
                     let datums = datum_vec.borrow_with(row);
-                    send_ws_response(
+                    feed_ws_response(
                         ws,
                         WebSocketResponse::Row(
                             datums
@@ -1370,6 +1409,7 @@ async fn stream_ws_peek_rows(
                     .await?;
                     rows_returned += 1;
                 }
+                ws.flush().await?;
             }
             Some(PeekResponseUnary::Error(error)) => {
                 return Ok(ws_peek_result(
@@ -1839,6 +1879,7 @@ async fn execute_stmt<S: ResultSender>(
         | ExecuteResponse::CreatedMaterializedView { .. }
         | ExecuteResponse::CreatedType
         | ExecuteResponse::CreatedNetworkPolicy
+        | ExecuteResponse::CreatedQueryPolicy
         | ExecuteResponse::Comment
         | ExecuteResponse::Deleted(_)
         | ExecuteResponse::DiscardedTemp
@@ -1933,8 +1974,13 @@ async fn execute_stmt<S: ResultSender>(
             let max_result_size = max_result_size(client).await;
 
             let rows = futures::stream::once(futures::future::ready(PeekResponseUnary::Rows(rows)));
-            let rows_stream =
-                RecordFirstRowStream::new(Box::new(rows), execute_started, client, None, None);
+            let rows_stream = RecordFirstRowStream::new(
+                Box::new(rows),
+                execute_started,
+                client,
+                None,
+                Some(StatementExecutionStrategy::Constant),
+            );
 
             StatementResult::Rows {
                 desc: desc.relation_desc.expect("RelationDesc must exist"),

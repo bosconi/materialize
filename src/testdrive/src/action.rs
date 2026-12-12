@@ -47,7 +47,7 @@ use mz_postgres_util::{
     sql as pg_sql,
 };
 use mz_sql::catalog::EnvironmentId;
-use mz_tls_util::make_tls;
+use mz_tls_util::make_tls_rustls;
 use openssl::pkcs12::Pkcs12;
 use rdkafka::ClientConfig;
 use rdkafka::producer::Producer;
@@ -236,6 +236,29 @@ pub struct MaterializeState {
     aws_connection_role_arn: Option<String>,
 }
 
+impl MaterializeState {
+    /// The base URL of Materialize's HTTP API, without a trailing slash.
+    pub fn http_url(&self) -> String {
+        let scheme = if self.use_https { "https" } else { "http" };
+        format!("{scheme}://{}", self.http_addr)
+    }
+
+    /// An HTTP client for requests to Materialize's HTTP API.
+    ///
+    /// With `use_https` the client accepts any server certificate, because
+    /// testdrive has no CA to verify Materialize's certificate against.
+    pub fn http_client(&self) -> reqwest::Client {
+        if self.use_https {
+            reqwest::Client::builder()
+                .danger_accept_invalid_certs(true)
+                .build()
+                .unwrap()
+        } else {
+            reqwest::Client::new()
+        }
+    }
+}
+
 pub struct State {
     // The Config that this `State` was originally created from.
     pub config: Config,
@@ -341,7 +364,7 @@ pub(crate) struct BackgroundTask {
 async fn cancel_background_query(cancel_token: &CancelToken, url: &str, timeout: Duration) {
     let tls = match tokio_postgres::Config::from_str(url)
         .map_err(anyhow::Error::from)
-        .and_then(|config| make_tls(&config).map_err(anyhow::Error::from))
+        .and_then(|config| make_tls_rustls(&config).map_err(anyhow::Error::from))
     {
         Ok(tls) => tls,
         Err(e) => {
@@ -419,6 +442,10 @@ impl State {
         self.cmd_vars.insert(
             "testdrive.materialize-sasl-sql-addr".into(),
             self.materialize.sasl_sql_addr.clone(),
+        );
+        self.cmd_vars.insert(
+            "testdrive.materialize-http-url".into(),
+            self.materialize.http_url(),
         );
         self.cmd_vars.insert(
             "testdrive.materialize-user".into(),
@@ -1166,7 +1193,7 @@ pub async fn create_state(
         .retry_async_canceling(|_| async move {
             let mut pgconfig = config.materialize_pgconfig.clone();
             pgconfig.connect_timeout(config.default_timeout);
-            let tls = make_tls(&pgconfig)?;
+            let tls = make_tls_rustls(&pgconfig)?;
             pgconfig.connect(tls).await.map_err(|e| anyhow!(e))
         })
         .await?;
@@ -1421,6 +1448,7 @@ async fn create_materialize_state(
         default_cluster_replica_size: "ABC".to_string(),
         default_cluster_replication_factor: 1,
         bootstrap_role: None,
+        force_catalog_migration: false,
     };
 
     let materialize_state = MaterializeState {

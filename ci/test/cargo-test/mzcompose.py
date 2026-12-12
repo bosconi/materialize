@@ -16,7 +16,8 @@ import multiprocessing
 import os
 import shutil
 import subprocess
-import sys
+import threading
+import time
 from argparse import Namespace
 from typing import Any, Literal
 from urllib.parse import quote
@@ -26,6 +27,7 @@ from materialize.cli.run import SANITIZER_TARGET
 from materialize.mzbuild import (
     CargoRegistryFetchFailure,
     RustIncrementalBuildFailure,
+    exit_for_retryable_build_failure,
     run_and_detect_retryable_build_failure,
 )
 from materialize.mzcompose.composition import Composition, WorkflowArgumentParser
@@ -48,7 +50,7 @@ SERVICES = [
         ports=["30123:30123"],
         allow_host_ports=True,
         advertised_listeners=[
-            "HOST://localhost:30123",
+            "HOST://127.0.0.1:30123",
             "PLAINTEXT://kafka:9092",
         ],
         environment_extra=[
@@ -74,6 +76,13 @@ SERVICES = [
         "clusterd", {"mzbuild": "clusterd"}
     ),  # Only to download the binary
 ]
+
+
+# How long to keep waiting for the clusterd image once the test build is done.
+# The build step finished within 2.7 min of an uncontended test build in 54 of
+# 55 PR builds (2026-12).
+CLUSTERD_IMAGE_GRACE_SECONDS = 180
+CLUSTERD_IMAGE_POLL_SECONDS = 20
 
 
 def pull_image(image: str) -> None:
@@ -139,7 +148,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
 
     env = dict(
         os.environ,
-        KAFKA_ADDRS="localhost:30123",
+        KAFKA_ADDRS="127.0.0.1:30123",
         SCHEMA_REGISTRY_URL=f"http://localhost:{c.default_port('schema-registry')}",
         POSTGRES_URL=postgres_url,
         MZ_TEST_MYSQL_URL=mysql_url,
@@ -367,50 +376,77 @@ def run_cargo_nextest(
     ), "Special handling of parallelism, only 1 and 2 supported"
     if buildkite.get_parallelism_count() == 1 or buildkite.get_parallelism_index() == 0:
 
-        def worker() -> None:
-            clusterd = c.compose["services"]["clusterd"]
+        test_build_done = threading.Event()
+        test_build_ok = False
+
+        def copy_clusterd_from_image(image: str) -> None:
+            pull_image(image)
+            container_id = subprocess.check_output(
+                ["docker", "create", image], text=True
+            ).strip()
             try:
-                image = clusterd["image"]
-                pull_image(image)
-                container_id = subprocess.check_output(
-                    ["docker", "create", image], text=True
-                ).strip()
-                try:
-                    target_dir = os.getenv("CARGO_TARGET_DIR", "target") + "/ci"
-                    os.makedirs(target_dir, exist_ok=True)
-                    subprocess.run(
-                        [
-                            "docker",
-                            "cp",
-                            f"{container_id}:/usr/local/bin/clusterd",
-                            target_dir,
-                        ],
-                        check=True,
-                    )
-                finally:
-                    subprocess.run(
-                        ["docker", "rm", container_id],
-                        check=False,
-                    )
-            except subprocess.CalledProcessError as e:
-                print(f"Failed to get clusterd image: {e}")
-                target_dir = os.getenv("CARGO_TARGET_DIR", "target")
-                clusterd_target_dir = target_dir + "/ci-clusterd"
-                spawn.runv(
+                target_dir = os.getenv("CARGO_TARGET_DIR", "target") + "/ci"
+                os.makedirs(target_dir, exist_ok=True)
+                subprocess.run(
                     [
-                        "cargo",
-                        "build",
-                        "--workspace",
-                        "--bin",
-                        "clusterd",
-                        "--profile=ci",
+                        "docker",
+                        "cp",
+                        f"{container_id}:/usr/local/bin/clusterd",
+                        target_dir,
                     ],
-                    env={**env, "CARGO_TARGET_DIR": clusterd_target_dir},
+                    check=True,
                 )
-                shutil.copy(
-                    clusterd_target_dir + "/ci/clusterd",
-                    target_dir + "/ci/",
+            finally:
+                subprocess.run(
+                    ["docker", "rm", container_id],
+                    check=False,
                 )
+
+        def worker() -> None:
+            image = c.compose["services"]["clusterd"]["image"]
+            # This step has no `depends_on`, so it starts alongside the build
+            # step that publishes the image, which usually lands while the test
+            # binaries below are still compiling. Compiling clusterd here as
+            # well competes with that compile for CPU, which cost ~2 min in 15
+            # of 24 PR runs (2026-12).
+            give_up_at: float | None = None
+            while True:
+                try:
+                    copy_clusterd_from_image(image)
+                    return
+                except subprocess.CalledProcessError as e:
+                    error = e
+                if not buildkite.is_in_buildkite():
+                    break
+                if test_build_done.is_set():
+                    if not test_build_ok:
+                        return
+                    if give_up_at is None:
+                        print(f"Waiting for {image} to be published")
+                        give_up_at = time.monotonic() + CLUSTERD_IMAGE_GRACE_SECONDS
+                    if time.monotonic() >= give_up_at:
+                        break
+                    time.sleep(CLUSTERD_IMAGE_POLL_SECONDS)
+                else:
+                    test_build_done.wait(CLUSTERD_IMAGE_POLL_SECONDS)
+            print(f"Failed to get clusterd image: {error}")
+            target_dir = os.getenv("CARGO_TARGET_DIR", "target")
+            clusterd_target_dir = target_dir + "/ci-clusterd"
+            spawn.runv(
+                [
+                    "cargo",
+                    "build",
+                    "--workspace",
+                    "--bin",
+                    "clusterd",
+                    "--profile=ci",
+                ],
+                env={**env, "CARGO_TARGET_DIR": clusterd_target_dir},
+            )
+            shutil.copy(
+                clusterd_target_dir + "/ci/clusterd",
+                target_dir + "/ci/",
+            )
 
         clusterd_thread = PropagatingThread(target=worker)
         clusterd_thread.start()
@@ -427,10 +463,11 @@ def run_cargo_nextest(
                 cwd=MZ_ROOT,
                 env=env,
             )
-        except RustIncrementalBuildFailure:
-            _handle_incremental_build_failure()
-        except CargoRegistryFetchFailure:
-            _handle_registry_fetch_failure()
+            test_build_ok = True
+        except (RustIncrementalBuildFailure, CargoRegistryFetchFailure) as e:
+            exit_for_retryable_build_failure(e)
+        finally:
+            test_build_done.set()
         clusterd_thread.join()
 
     try:
@@ -452,20 +489,5 @@ def run_cargo_nextest(
             cwd=MZ_ROOT,
             env=env,
         )
-    except RustIncrementalBuildFailure:
-        _handle_incremental_build_failure()
-    except CargoRegistryFetchFailure:
-        _handle_registry_fetch_failure()
-
-
-def _handle_incremental_build_failure() -> None:
-    print("--- Detected incremental build failure, clearing cargo target directories")
-    for dir in ["target", "target-xcompile"]:
-        if os.path.exists(dir):
-            shutil.rmtree(dir, ignore_errors=True)
-    sys.exit(199)
-
-
-def _handle_registry_fetch_failure() -> None:
-    print("--- Detected transient cargo registry failure, retrying")
-    sys.exit(199)
+    except (RustIncrementalBuildFailure, CargoRegistryFetchFailure) as e:
+        exit_for_retryable_build_failure(e)

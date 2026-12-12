@@ -32,16 +32,18 @@ use mz_build_info::{BuildInfo, build_info};
 use mz_catalog::config::{BuiltinItemMigrationConfig, ClusterReplicaSizeMap, StateConfig};
 use mz_catalog::durable::debug::{
     AuditLogCollection, ClusterCollection, ClusterIntrospectionSourceIndexCollection,
-    ClusterReplicaCollection, ClusterSystemConfigurationCollection, Collection, CollectionTrace,
-    CollectionType, CommentCollection, ConfigCollection, DatabaseCollection, DebugCatalogState,
-    DefaultPrivilegeCollection, IdAllocatorCollection, ItemCollection, NetworkPolicyCollection,
-    ReplicaSystemConfigurationCollection, RoleAuthCollection, RoleCollection, SchemaCollection,
-    SettingCollection, SourceReferencesCollection, StorageCollectionMetadataCollection,
-    SystemConfigurationCollection, SystemItemMappingCollection, SystemPrivilegeCollection, Trace,
-    TxnWalShardCollection, UnfinalizedShardsCollection,
+    ClusterReplicaCollection, ClusterReplicaSizeCollection, ClusterSystemConfigurationCollection,
+    Collection, CollectionTrace, CollectionType, CommentCollection, ConfigCollection,
+    DatabaseCollection, DebugCatalogState, DefaultPrivilegeCollection, IdAllocatorCollection,
+    IndexColumnsCollection, ItemCollection, ItemColumnsCollection, NetworkPolicyCollection,
+    QueryPolicyCollection, ReplicaSystemConfigurationCollection, RoleAuthCollection,
+    RoleCollection, SchemaCollection, SettingCollection, SourceReferencesCollection,
+    StorageCollectionMetadataCollection, SystemConfigurationCollection,
+    SystemItemMappingCollection, SystemPrivilegeCollection, Trace, TxnWalShardCollection,
+    UnfinalizedShardsCollection,
 };
 use mz_catalog::durable::{
-    BootstrapArgs, OpenableDurableCatalogState, persist_backed_catalog_state,
+    AuditLogParts, BootstrapArgs, OpenableDurableCatalogState, persist_backed_catalog_state,
 };
 use mz_catalog::memory::objects::CatalogItem;
 use mz_cloud_resources::AwsExternalIdPrefix;
@@ -162,6 +164,10 @@ enum Action {
     /// or error message. Exits with 0 if the upgrade would succeed, otherwise
     /// non-zero. Can be used on a running environmentd. Operates without
     /// interfering with it or committing any data to that catalog.
+    ///
+    /// Also checks the audit log part skip that environmentd uses at boot: if
+    /// opening the catalog skips any part, it fails unless a full read matches
+    /// in everything other than audit log entries.
     UpgradeCheck {
         #[clap(flatten)]
         secrets: SecretsReaderCliArgs,
@@ -214,12 +220,18 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
     let persist_client = persist_clients.open(persist_location).await?;
     let organization_id = args.environment_id.organization_id();
     let metrics = Arc::new(mz_catalog::durable::Metrics::new(&metrics_registry));
+    let audit_log_parts = match args.action {
+        // Checks the audit log part skip that `environmentd` uses at boot against this catalog.
+        Action::UpgradeCheck { .. } => AuditLogParts::SkipAndVerify,
+        _ => AuditLogParts::Fetch,
+    };
     let openable_state = persist_backed_catalog_state(
         persist_client.clone(),
         organization_id,
         BUILD_INFO.semver_version(),
         args.deploy_generation,
         metrics,
+        audit_log_parts,
     )
     .await?;
 
@@ -300,7 +312,13 @@ macro_rules! for_collection {
             }
             CollectionType::IdAlloc => $fn::<IdAllocatorCollection>($($arg),*).await?,
             CollectionType::Item => $fn::<ItemCollection>($($arg),*).await?,
+            CollectionType::ItemColumns => $fn::<ItemColumnsCollection>($($arg),*).await?,
+            CollectionType::IndexColumns => $fn::<IndexColumnsCollection>($($arg),*).await?,
+            CollectionType::ClusterReplicaSize => {
+                $fn::<ClusterReplicaSizeCollection>($($arg),*).await?
+            }
             CollectionType::NetworkPolicy => $fn::<NetworkPolicyCollection>($($arg),*).await?,
+            CollectionType::QueryPolicy => $fn::<QueryPolicyCollection>($($arg),*).await?,
             CollectionType::Role => $fn::<RoleCollection>($($arg),*).await?,
             CollectionType::RoleAuth => $fn::<RoleAuthCollection>($($arg),*).await?,
             CollectionType::Schema => $fn::<SchemaCollection>($($arg),*).await?,
@@ -456,13 +474,17 @@ async fn dump(
         clusters,
         introspection_sources,
         cluster_replicas,
+        cluster_replica_sizes,
         comments,
         configs,
         databases,
         default_privileges,
         id_allocator,
         items,
+        item_columns,
+        index_columns,
         network_policies,
+        query_policies,
         roles,
         role_auth,
         schemas,
@@ -500,6 +522,13 @@ async fn dump(
         stats_only,
         consolidate,
     );
+    dump_col(
+        &mut data,
+        cluster_replica_sizes,
+        &ignore,
+        stats_only,
+        consolidate,
+    );
     dump_col(&mut data, comments, &ignore, stats_only, consolidate);
     dump_col(&mut data, configs, &ignore, stats_only, consolidate);
     dump_col(&mut data, databases, &ignore, stats_only, consolidate);
@@ -512,6 +541,8 @@ async fn dump(
     );
     dump_col(&mut data, id_allocator, &ignore, stats_only, consolidate);
     dump_col(&mut data, items, &ignore, stats_only, consolidate);
+    dump_col(&mut data, item_columns, &ignore, stats_only, consolidate);
+    dump_col(&mut data, index_columns, &ignore, stats_only, consolidate);
     dump_col(
         &mut data,
         network_policies,
@@ -519,6 +550,7 @@ async fn dump(
         stats_only,
         consolidate,
     );
+    dump_col(&mut data, query_policies, &ignore, stats_only, consolidate);
     dump_col(&mut data, roles, &ignore, stats_only, consolidate);
     dump_col(&mut data, role_auth, &ignore, stats_only, consolidate);
     dump_col(&mut data, schemas, &ignore, stats_only, consolidate);
@@ -616,6 +648,7 @@ async fn upgrade_check(
                 default_cluster_replication_factor: 1,
                 bootstrap_role: None,
                 cluster_replica_size_map: cluster_replica_sizes.clone(),
+                force_catalog_migration: false,
             },
         )
         .await?;

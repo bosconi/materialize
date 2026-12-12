@@ -9,6 +9,9 @@
 
 //! Constant builtin views exposing information about builtin objects.
 
+use std::borrow::Cow;
+use std::collections::{BTreeMap, BTreeSet};
+
 use itertools::Itertools;
 use mz_catalog_protos::objects::CatalogItemType;
 use mz_ore::collections::CollectionExt;
@@ -19,16 +22,20 @@ use mz_repr::namespaces::MZ_INTERNAL_SCHEMA;
 use mz_repr::{RelationDesc, SqlScalarType};
 use mz_sql::ast::Statement;
 use mz_sql::ast::display::{AstDisplay, escaped_string_literal};
-use mz_sql::catalog::{NameReference, ObjectType};
+use mz_sql::catalog::{CatalogType, NameReference, ObjectType, TypeCategory};
 use mz_sql::rbac;
 use mz_sql::session::user::MZ_SYSTEM_ROLE_ID;
 
-use crate::builtin::{Builtin, BuiltinView, PUBLIC_SELECT, assert_safe_builtin_name};
+use crate::builtin::{Builtin, BuiltinType, BuiltinView, PUBLIC_SELECT, assert_safe_builtin_name};
 
 /// Generate builtin views reporting the given builtins.
 ///
-/// Used in the [`super::BUILTINS_STATIC`] initializer.
+/// Used in the [`super::BUILTINS_STATIC`] initializer, which keeps the
+/// `Builtin::Type`s in `builtin_types` and the `Builtin::Func`s in
+/// `builtin_funcs` apart from the other `builtin_items`.
 pub(super) fn builtins(
+    builtin_types: &[Builtin<NameReference>],
+    builtin_funcs: &[Builtin<NameReference>],
     builtin_items: &[Builtin<NameReference>],
 ) -> impl Iterator<Item = Builtin<NameReference>> {
     let sources: &'static BuiltinView = Box::leak(Box::new(make_builtin_sources(builtin_items)));
@@ -38,14 +45,57 @@ pub(super) fn builtins(
     let indexes: &'static BuiltinView = Box::leak(Box::new(make_builtin_indexes(builtin_items)));
     let log_indexes: &'static BuiltinView =
         Box::leak(Box::new(make_builtin_log_indexes(builtin_items)));
+    let index_columns: &'static BuiltinView =
+        Box::leak(Box::new(make_builtin_index_columns(builtin_items)));
+    let types: &'static BuiltinView = Box::leak(Box::new(make_builtin_types(builtin_types)));
+    let functions: &'static BuiltinView = Box::leak(Box::new(make_builtin_functions(
+        builtin_types,
+        builtin_funcs,
+    )));
+    let operators: &'static BuiltinView =
+        Box::leak(Box::new(make_builtin_operators(builtin_types)));
 
     // The generated views above, and `mz_builtin_views` itself, are listed in
     // `mz_builtin_views` with placeholder SQL rather than their real
     // definitions. See `make_builtin_views`.
+    //
+    // `mz_builtin_columns` lists the columns of every builtin relation,
+    // `mz_builtin_views` and itself included, and `mz_builtin_views` lists it.
+    // Both need only the other's identity and declared desc, so the columns
+    // view is built in two steps around the views view.
+    let mut columns = builtin_columns_view();
     let views: &'static BuiltinView = Box::leak(Box::new(make_builtin_views(
         builtin_items,
-        [log_indexes, sources, materialized_views, tables, indexes],
+        [
+            log_indexes,
+            sources,
+            materialized_views,
+            tables,
+            indexes,
+            index_columns,
+            &columns,
+            types,
+            functions,
+            operators,
+        ],
     )));
+    make_builtin_columns_sql(
+        builtin_items,
+        [
+            log_indexes,
+            sources,
+            materialized_views,
+            tables,
+            indexes,
+            index_columns,
+            types,
+            functions,
+            operators,
+            views,
+        ],
+        &mut columns,
+    );
+    let columns: &'static BuiltinView = Box::leak(Box::new(columns));
 
     // Creation order: `mz_builtin_sources` reads `mz_builtin_log_indexes`, so
     // the latter has to exist first.
@@ -55,6 +105,11 @@ pub(super) fn builtins(
         materialized_views,
         tables,
         indexes,
+        index_columns,
+        columns,
+        types,
+        functions,
+        operators,
         views,
     ]
     .into_iter()
@@ -405,6 +460,287 @@ FROM (VALUES {values}) AS v(oid, schema_name, name, col_list, privileges)"
     }
 }
 
+/// Generates `mz_internal.mz_builtin_types`, which our builtin type relations
+/// use to report builtin types.
+fn make_builtin_types(builtin_types: &[Builtin<NameReference>]) -> BuiltinView {
+    let types: Vec<&BuiltinType<NameReference>> = builtin_types
+        .iter()
+        .filter_map(|b| match b {
+            Builtin::Type(t) => Some(*t),
+            _ => None,
+        })
+        .collect();
+    let by_name: BTreeMap<&str, &BuiltinType<NameReference>> =
+        types.iter().map(|t| (t.name, *t)).collect();
+    // The privileges `apply_system_object_mapping_update` grants every builtin
+    // type.
+    let privileges = make_privileges_sql(
+        &[rbac::default_builtin_object_privilege(ObjectType::Type)],
+        &rbac::owner_privilege(ObjectType::Type, MZ_SYSTEM_ROLE_ID),
+    );
+    let values = types
+        .iter()
+        .map(|t| {
+            assert_safe_builtin_name(t.name, "type");
+            let (type_kind, element) = match &t.details.typ {
+                CatalogType::Array { element_reference } => ("array", Some(*element_reference)),
+                CatalogType::Pseudo => ("pseudo", None),
+                // `mz_list_types` and `mz_map_types` read only user-defined
+                // types, so a builtin list or map would go unreported.
+                CatalogType::List { .. } | CatalogType::Map { .. } => panic!(
+                    "builtin type {} is a list or map, which mz_builtin_types cannot report",
+                    t.name
+                ),
+                _ => ("base", None),
+            };
+            let (element_schema_name, element_name) = match element {
+                Some(name) => {
+                    let element = by_name.get(name).unwrap_or_else(|| {
+                        panic!(
+                            "builtin type {} references unknown builtin type {name}",
+                            t.name
+                        )
+                    });
+                    (
+                        escaped_string_literal(element.schema).to_string(),
+                        escaped_string_literal(name).to_string(),
+                    )
+                }
+                None => ("NULL::text".to_string(), "NULL::text".to_string()),
+            };
+            let category = TypeCategory::from_catalog_type(&t.details.typ).to_string();
+            let (typinput, typreceive, typsend) = match &t.details.pg_metadata {
+                Some(pg) => (
+                    format!("{}::oid", pg.typinput_oid),
+                    format!("{}::oid", pg.typreceive_oid),
+                    format!("{}::oid", pg.typsend_oid),
+                ),
+                None => (
+                    "NULL::oid".to_string(),
+                    "NULL::oid".to_string(),
+                    "NULL::oid".to_string(),
+                ),
+            };
+            // `typlen` is NULL for a type without a pgwire type.
+            let typlen = match mz_pgrepr::Type::from_builtin_oid(t.oid) {
+                Some(pg_type) => format!("{}::int2", pg_type.typlen()),
+                None => "NULL::int2".to_string(),
+            };
+            format!(
+                "({}::oid, {}, {}, {}, '{type_kind}', {privileges}, {element_schema_name}, {element_name}, {typinput}, {typreceive}, {typsend}, {typlen})",
+                t.oid,
+                escaped_string_literal(t.schema),
+                escaped_string_literal(t.name),
+                escaped_string_literal(&category),
+            )
+        })
+        .join(",");
+    let sql = format!(
+        "
+SELECT oid, schema_name, name, category, type_kind, privileges, element_schema_name, element_name, typinput, typreceive, typsend, typlen
+FROM (VALUES {values}) AS v(oid, schema_name, name, category, type_kind, privileges, element_schema_name, element_name, typinput, typreceive, typsend, typlen)"
+    );
+
+    BuiltinView {
+        name: "mz_builtin_types",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::VIEW_MZ_BUILTIN_TYPES_OID,
+        desc: RelationDesc::builder()
+            .with_column("oid", SqlScalarType::Oid.nullable(false))
+            .with_column("schema_name", SqlScalarType::String.nullable(false))
+            .with_column("name", SqlScalarType::String.nullable(false))
+            .with_column("category", SqlScalarType::String.nullable(false))
+            // The per-kind view a type belongs to: `array`, `pseudo`,
+            // or `base` for everything else, range types included.
+            .with_column("type_kind", SqlScalarType::String.nullable(false))
+            .with_column(
+                "privileges",
+                SqlScalarType::Array(Box::new(SqlScalarType::MzAclItem)).nullable(false),
+            )
+            // `element_schema_name` and `element_name` are an array type's element type.
+            .with_column("element_schema_name", SqlScalarType::String.nullable(true))
+            .with_column("element_name", SqlScalarType::String.nullable(true))
+            .with_column("typinput", SqlScalarType::Oid.nullable(true))
+            .with_column("typreceive", SqlScalarType::Oid.nullable(true))
+            .with_column("typsend", SqlScalarType::Oid.nullable(true))
+            .with_column("typlen", SqlScalarType::Int16.nullable(true))
+            // NOTE: The declared keys must exactly match the keys the
+            // optimizer derives from the generated VALUES list
+            // (`verify_builtin_descs` enforces this). Builtin type names are
+            // unique across schemas, which `test_builtins_static_dependency_order`
+            // asserts, so `name` is a key.
+            .with_key(vec![0])
+            .with_key(vec![2])
+            .finish(),
+        column_comments: Default::default(),
+        sql: Box::leak(sql.into_boxed_str()),
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    }
+}
+
+/// Generates `mz_internal.mz_builtin_functions`, one row per implementation of
+/// each builtin function.
+fn make_builtin_functions(
+    builtin_types: &[Builtin<NameReference>],
+    builtin_funcs: &[Builtin<NameReference>],
+) -> BuiltinView {
+    let type_names = builtin_type_names(builtin_types);
+    let type_names = &type_names;
+    let values = builtin_funcs
+        .iter()
+        .filter_map(|b| match b {
+            Builtin::Func(f) => Some(f),
+            _ => None,
+        })
+        .flat_map(|func| {
+            assert_safe_builtin_name(func.name, "function");
+            let kind = func.inner.class();
+            func.inner.func_impls().into_iter().map(move |imp| {
+                format!(
+                    "({}::oid, {}, {}, '{kind}', {}, {}, {}, {})",
+                    imp.oid,
+                    escaped_string_literal(func.schema),
+                    escaped_string_literal(func.name),
+                    type_names_sql(&imp.arg_typs, type_names),
+                    type_name_sql(imp.variadic_typ, type_names),
+                    type_name_sql(imp.return_typ, type_names),
+                    imp.return_is_set,
+                )
+            })
+        })
+        .join(",");
+    let sql = format!(
+        "
+SELECT oid, schema_name, name, kind, argument_type_names, variadic_argument_type_name, return_type_name, returns_set
+FROM (VALUES {values}) AS v(oid, schema_name, name, kind, argument_type_names, variadic_argument_type_name, return_type_name, returns_set)"
+    );
+
+    BuiltinView {
+        name: "mz_builtin_functions",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::VIEW_MZ_BUILTIN_FUNCTIONS_OID,
+        desc: RelationDesc::builder()
+            .with_column("oid", SqlScalarType::Oid.nullable(false))
+            .with_column("schema_name", SqlScalarType::String.nullable(false))
+            .with_column("name", SqlScalarType::String.nullable(false))
+            .with_column("kind", SqlScalarType::String.nullable(false))
+            .with_column(
+                "argument_type_names",
+                SqlScalarType::Array(Box::new(SqlScalarType::String)).nullable(false),
+            )
+            .with_column(
+                "variadic_argument_type_name",
+                SqlScalarType::String.nullable(true),
+            )
+            .with_column("return_type_name", SqlScalarType::String.nullable(true))
+            .with_column("returns_set", SqlScalarType::Bool.nullable(false))
+            // NOTE: The declared keys must exactly match the keys the
+            // optimizer derives from the generated VALUES list
+            // (`verify_builtin_descs` enforces this). Every implementation has
+            // its own oid, which `test_compare_builtins_postgres` asserts, so
+            // `oid` is a key.
+            .with_key(vec![0])
+            .finish(),
+        column_comments: Default::default(),
+        sql: Box::leak(sql.into_boxed_str()),
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    }
+}
+
+/// Generates `mz_internal.mz_builtin_operators`, one row per implementation of
+/// each operator in [`mz_sql::func::OP_IMPLS`].
+fn make_builtin_operators(builtin_types: &[Builtin<NameReference>]) -> BuiltinView {
+    let type_names = builtin_type_names(builtin_types);
+    let type_names = &type_names;
+    let values = mz_sql::func::OP_IMPLS
+        .iter()
+        .flat_map(|(op, func)| {
+            assert!(
+                matches!(func, mz_sql::func::Func::Scalar(_)),
+                "operator {op} is not a scalar function"
+            );
+            func.func_impls().into_iter().map(move |imp| {
+                format!(
+                    "({}::oid, {}, {}, {})",
+                    imp.oid,
+                    escaped_string_literal(op),
+                    type_names_sql(&imp.arg_typs, type_names),
+                    type_name_sql(imp.return_typ, type_names),
+                )
+            })
+        })
+        .join(",");
+    let sql = format!(
+        "
+SELECT oid, name, argument_type_names, return_type_name
+FROM (VALUES {values}) AS v(oid, name, argument_type_names, return_type_name)"
+    );
+
+    BuiltinView {
+        name: "mz_builtin_operators",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::VIEW_MZ_BUILTIN_OPERATORS_OID,
+        desc: RelationDesc::builder()
+            .with_column("oid", SqlScalarType::Oid.nullable(false))
+            .with_column("name", SqlScalarType::String.nullable(false))
+            .with_column(
+                "argument_type_names",
+                SqlScalarType::Array(Box::new(SqlScalarType::String)).nullable(false),
+            )
+            .with_column("return_type_name", SqlScalarType::String.nullable(false))
+            // NOTE: The declared keys must exactly match the keys the
+            // optimizer derives from the generated VALUES list
+            // (`verify_builtin_descs` enforces this). Every implementation has
+            // its own oid, which `test_compare_builtins_postgres` asserts, so
+            // `oid` is a key.
+            .with_key(vec![0])
+            .finish(),
+        column_comments: Default::default(),
+        sql: Box::leak(sql.into_boxed_str()),
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    }
+}
+
+/// The names of the builtin types
+fn builtin_type_names(builtin_types: &[Builtin<NameReference>]) -> BTreeSet<&str> {
+    builtin_types
+        .iter()
+        .filter_map(|b| match b {
+            Builtin::Type(t) => Some(t.name),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `name` as a SQL string literal, or NULL for no type.
+fn type_name_sql(name: Option<&str>, type_names: &BTreeSet<&str>) -> String {
+    match name {
+        Some(name) => {
+            assert!(
+                type_names.contains(name),
+                "function signature references unknown builtin type {name}"
+            );
+            escaped_string_literal(name).to_string()
+        }
+        None => "NULL::text".to_string(),
+    }
+}
+
+/// `names` as a SQL `text[]` literal.
+fn type_names_sql(names: &[&str], type_names: &BTreeSet<&str>) -> String {
+    if names.is_empty() {
+        return "ARRAY[]::text[]".to_string();
+    }
+    let names = names
+        .iter()
+        .map(|name| type_name_sql(Some(name), type_names))
+        .join(", ");
+    format!("ARRAY[{names}]")
+}
+
 /// Generates `mz_internal.mz_builtin_views`, listing every builtin view,
 /// including itself and the `generated` views.
 ///
@@ -425,7 +761,7 @@ FROM (VALUES {values}) AS v(oid, schema_name, name, col_list, privileges)"
 /// declared keys rely on.
 fn make_builtin_views(
     builtin_items: &[Builtin<NameReference>],
-    generated: [&BuiltinView; 5],
+    generated: [&BuiltinView; 10],
 ) -> BuiltinView {
     let iter = builtin_items.iter().filter_map(|b| match b {
         Builtin::View(x) => Some(*x),
@@ -504,10 +840,243 @@ FROM (VALUES {values}) AS v(oid, schema_name, name, definition, privileges, crea
     view
 }
 
+/// `mz_internal.mz_builtin_columns` without its SQL, which
+/// `make_builtin_columns_sql` fills in.
+fn builtin_columns_view() -> BuiltinView {
+    BuiltinView {
+        name: "mz_builtin_columns",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::VIEW_MZ_BUILTIN_COLUMNS_OID,
+        desc: RelationDesc::builder()
+            .with_column("schema_name", SqlScalarType::String.nullable(false))
+            .with_column("relation_name", SqlScalarType::String.nullable(false))
+            .with_column("name", SqlScalarType::String.nullable(false))
+            .with_column("position", SqlScalarType::UInt64.nullable(false))
+            .with_column("nullable", SqlScalarType::Bool.nullable(false))
+            .with_column("type", SqlScalarType::String.nullable(false))
+            .with_column("default", SqlScalarType::String.nullable(true))
+            .with_column("type_oid", SqlScalarType::Oid.nullable(false))
+            .with_column("type_mod", SqlScalarType::Int32.nullable(false))
+            // No single column is unique, so the optimizer derives no key
+            // from the generated VALUES list (`verify_builtin_descs`
+            // enforces that the declared keys match).
+            .finish(),
+        column_comments: Default::default(),
+        sql: "",
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    }
+}
+
+/// Fills in the SQL of `mz_internal.mz_builtin_columns`: one VALUES row per
+/// column of every builtin relation, the `mz_builtin_*` views and `mz_columns`
+/// itself.
+fn make_builtin_columns_sql(
+    builtin_items: &[Builtin<NameReference>],
+    generated: [&BuiltinView; 10],
+    columns: &mut BuiltinView,
+) {
+    // Map to (schema, relation, desc)
+    let relations = builtin_items
+        .iter()
+        .filter_map(|b| match b {
+            Builtin::Table(t) => Some((t.schema, t.name, Cow::Borrowed(&t.desc))),
+            Builtin::Source(s) => Some((s.schema, s.name, Cow::Borrowed(&s.desc))),
+            Builtin::Log(l) => Some((l.schema, l.name, Cow::Owned(l.variant.desc()))),
+            Builtin::View(v) => Some((v.schema, v.name, Cow::Borrowed(&v.desc))),
+            Builtin::MaterializedView(mv) => Some((mv.schema, mv.name, Cow::Borrowed(&mv.desc))),
+            Builtin::Type(_) | Builtin::Func(_) | Builtin::Index(_) | Builtin::Connection(_) => {
+                None
+            }
+        })
+        .chain(
+            generated
+                .iter()
+                .copied()
+                .chain([&*columns])
+                .map(|v| (v.schema, v.name, Cow::Borrowed(&v.desc))),
+        );
+    let values = relations
+        .flat_map(|(schema, relation, desc)| {
+            let schema = escaped_string_literal(schema);
+            let relation = escaped_string_literal(relation);
+            desc.iter()
+                .enumerate()
+                .map(|(i, (name, typ))| {
+                    let pg_type = mz_pgrepr::Type::from(&typ.scalar_type);
+                    // Map into (schema_name, relation_name, name, position, nullable, type, default, type_oid, type_mod)
+                    format!(
+                        "({schema}, {relation}, {}, {}, {}, {}, {}, {}, {})",
+                        escaped_string_literal(name.as_str()),
+                        // Columns are 1-positioned
+                        i + 1,
+                        typ.nullable,
+                        escaped_string_literal(pg_type.name()),
+                        // No builtin relation has column defaults.
+                        "NULL",
+                        pg_type.oid(),
+                        pg_type.typmod(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        })
+        .join(",");
+    // DEFAULT is a SQL keyword, thus we must quote it
+    let sql = format!(
+        "
+SELECT schema_name, relation_name, name, position::uint8 AS position, nullable, type, \"default\", type_oid::oid AS type_oid, type_mod
+FROM (VALUES {values}) AS v(schema_name, relation_name, name, position, nullable, type, \"default\", type_oid, type_mod)"
+    );
+    columns.sql = Box::leak(sql.into_boxed_str());
+}
+
+/// Generates `mz_internal.mz_builtin_index_columns`: one row per key of each
+/// builtin index and of the introspection index each cluster maintains on a
+/// builtin log.
+fn make_builtin_index_columns(builtin_items: &[Builtin<NameReference>]) -> BuiltinView {
+    let descs: BTreeMap<(&str, &str), Cow<RelationDesc>> = builtin_items
+        .iter()
+        .filter_map(|b| match b {
+            Builtin::Table(t) => Some(((t.schema, t.name), Cow::Borrowed(&t.desc))),
+            Builtin::Source(s) => Some(((s.schema, s.name), Cow::Borrowed(&s.desc))),
+            Builtin::Log(l) => Some(((l.schema, l.name), Cow::Owned(l.variant.desc()))),
+            Builtin::View(v) => Some(((v.schema, v.name), Cow::Borrowed(&v.desc))),
+            Builtin::MaterializedView(mv) => Some(((mv.schema, mv.name), Cow::Borrowed(&mv.desc))),
+            Builtin::Type(_) | Builtin::Func(_) | Builtin::Index(_) | Builtin::Connection(_) => {
+                None
+            }
+        })
+        .collect();
+
+    let index_values = builtin_items
+        .iter()
+        .filter_map(|b| match b {
+            Builtin::Index(index) => Some(*index),
+            _ => None,
+        })
+        .flat_map(|index| {
+            // To get information about a builtin index column, we parse the DDL of the
+            // builtin index to get information about the underlying relation, get the
+            // underlying relation's desc, then get the `on_position` and nullability from that.
+            let create_sql = index.create_sql();
+            let stmt = mz_sql::parse::parse(&create_sql)
+                .unwrap_or_else(|e| panic!("invalid sql for builtin index {}: {e}", index.name))
+                .into_element()
+                .ast;
+            let Statement::CreateIndex(stmt) = stmt else {
+                panic!("expected CreateIndex for builtin index {}", index.name);
+            };
+            let mz_sql::ast::RawItemName::Name(on_name) = stmt.on_name else {
+                panic!("expected Name for on_name in builtin index {}", index.name);
+            };
+            let [on_schema, on_relation] = &on_name.0[..] else {
+                panic!(
+                    "expected schema.name format for on_name in builtin index {}",
+                    index.name
+                );
+            };
+            let desc = descs
+                .get(&(on_schema.as_str(), on_relation.as_str()))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "builtin index {} is on unknown relation {on_schema}.{on_relation}",
+                        index.name
+                    )
+                });
+            let key_parts = stmt
+                .key_parts
+                .unwrap_or_else(|| panic!("builtin index {} must have explicit key parts", index.name));
+            key_parts
+                .into_iter()
+                .enumerate()
+                .map(|(i, expr)| {
+                    // All builtin indexes don't have an expression as a key. If any of them do
+                    // in the future, we panic here since we can only determine their nullability
+                    // from the planner.
+                    let mz_sql::ast::Expr::Identifier(parts) = &expr else {
+                        panic!("builtin index {} has an expression key {expr}", index.name);
+                    };
+                    let [column] = &parts[..] else {
+                        panic!("builtin index {} has a qualified key {expr}", index.name);
+                    };
+                    let position = desc
+                        .iter_names()
+                        .position(|name| name.as_str() == column.as_str())
+                        .unwrap_or_else(|| {
+                            panic!(
+                                "builtin index {} keys on unknown column {column} of {on_schema}.{on_relation}",
+                                index.name
+                            )
+                        });
+                    let nullable = desc.typ().column_types[position].nullable;
+                    format!(
+                        "('{}', {}, {}, {}, 'index')",
+                        index.name,
+                        i + 1,
+                        position + 1,
+                        nullable
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+
+    let log_values = builtin_items
+        .iter()
+        .filter_map(|b| match b {
+            Builtin::Log(log) => Some(*log),
+            _ => None,
+        })
+        .flat_map(|log| {
+            let desc = log.variant.desc();
+            log.variant
+                .index_by()
+                .into_iter()
+                .enumerate()
+                .map(|(i, column)| {
+                    let nullable = desc.typ().column_types[column].nullable;
+                    format!(
+                        "('{}', {}, {}, {}, 'log')",
+                        log.name,
+                        i + 1,
+                        column + 1,
+                        nullable
+                    )
+                })
+                .collect::<Vec<_>>()
+        });
+
+    let values = index_values.chain(log_values).join(",");
+    let sql = format!(
+        "
+SELECT name, index_position::uint8 AS index_position, on_position::uint8 AS on_position, nullable, type
+FROM (VALUES {values}) AS v(name, index_position, on_position, nullable, type)"
+    );
+
+    BuiltinView {
+        name: "mz_builtin_index_columns",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::VIEW_MZ_BUILTIN_INDEX_COLUMNS_OID,
+        desc: RelationDesc::builder()
+            .with_column("name", SqlScalarType::String.nullable(false))
+            .with_column("index_position", SqlScalarType::UInt64.nullable(false))
+            .with_column("on_position", SqlScalarType::UInt64.nullable(false))
+            .with_column("nullable", SqlScalarType::Bool.nullable(false))
+            .with_column("type", SqlScalarType::String.nullable(false))
+            // No single column is unique, so the optimizer derives no key
+            // from the generated VALUES list (`verify_builtin_descs`
+            // enforces that the declared keys match).
+            .finish(),
+        column_comments: Default::default(),
+        sql: Box::leak(sql.into_boxed_str()),
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    }
+}
+
 /// The `object_type` of a builtin's `GidMapping` record in `mz_catalog_raw`, as a
 /// SQL literal spelled the way `->>` renders it, so that catalog views can join
 /// the record on it without hardcoding the enum's discriminants.
-fn gid_mapping_object_type(item_type: CatalogItemType) -> String {
+pub(super) fn gid_mapping_object_type(item_type: CatalogItemType) -> String {
     // `mz_catalog_raw` rows are built with `serde_json::to_value`, so this is
     // the exact value `->>` renders.
     let repr =

@@ -33,6 +33,7 @@ const buildRow = (overrides: Partial<FreshnessRow>): FreshnessRow => ({
   current: 420,
   peak: 9_000,
   p90: 9_000,
+  p99: 9_000,
   breachValue: 9_000,
   breaching: true,
   color: "#ff0000",
@@ -68,6 +69,40 @@ const rows: FreshnessRow[] = [
 ];
 
 describe("FreshnessTable", () => {
+  it("links each object to its critical path on the Objects page", async () => {
+    await renderComponent(<FreshnessTable rows={rows} scope="cluster" />);
+
+    expect(
+      await screen.findByRole("link", { name: "Critical Path for orders_mv" }),
+    ).toHaveAttribute(
+      "href",
+      expect.stringMatching(/\/maintained-objects\/u1\?tab=freshness$/),
+    );
+  });
+
+  it.each([
+    ["written with INSERT or by a webhook", new Set<string>(), false],
+    ["fed by a source", new Set(["u1"]), true],
+    ["while the source-fed tables load", undefined, false],
+  ])(
+    "offers a critical path for a table %s: %s",
+    async (_label, sourceFedTableIds, offered) => {
+      await renderComponent(
+        <FreshnessTable
+          scope="schema"
+          sourceFedTableIds={sourceFedTableIds}
+          rows={[buildRow({ objectName: "orders", objectType: "table" })]}
+        />,
+      );
+
+      await screen.findByText("orders");
+      expect(
+        screen.queryByRole("link", { name: "Critical Path for orders" }) !==
+          null,
+      ).toBe(offered);
+    },
+  );
+
   it("lists every object, over threshold or not", async () => {
     await renderComponent(<FreshnessTable rows={rows} scope="cluster" />);
 
@@ -206,10 +241,16 @@ describe("FreshnessTable placement column", () => {
     scope: FreshnessScope,
     search: string,
     tableRows: FreshnessRow[],
+    placementPathname?: string,
   ) =>
-    renderComponent(<FreshnessTable rows={tableRows} scope={scope} />, {
-      initialRouterEntries: [search],
-    });
+    renderComponent(
+      <FreshnessTable
+        rows={tableRows}
+        scope={scope}
+        placementPathname={placementPathname}
+      />,
+      { initialRouterEntries: [search] },
+    );
   const searchOf = (link: HTMLElement) =>
     new URLSearchParams(link.getAttribute("href")?.split("?")[1]);
 
@@ -231,6 +272,25 @@ describe("FreshnessTable placement column", () => {
     expect(search.get("schema")).toBe("u3");
     expect(search.get("cluster")).toBeNull();
     // The reader's other controls survive the jump.
+    expect(search.get("threshold")).toBe("5000");
+    expect(search.get("type")).toBe("index,sink");
+  });
+
+  it("links a schema to the given page, keeping the other controls", async () => {
+    await renderAt(
+      "cluster",
+      "/u1/quickstart/freshness?threshold=5000&type=index,sink",
+      [buildRow({})],
+      "/freshness",
+    );
+
+    const link = await screen.findByRole("link", {
+      name: "materialize.public",
+    });
+    expect(link.getAttribute("href")?.split("?")[0]).toBe("/freshness");
+    const search = searchOf(link);
+    expect(search.get("scope")).toBe("schema");
+    expect(search.get("schema")).toBe("u3");
     expect(search.get("threshold")).toBe("5000");
     expect(search.get("type")).toBe("index,sink");
   });
@@ -262,7 +322,11 @@ describe("FreshnessTable placement column", () => {
     ]);
 
     const row = (await screen.findByText("orders")).closest("tr");
-    expect(within(row!).getAllByRole("link")).toHaveLength(1);
+    expect(
+      within(row!)
+        .getAllByRole("link")
+        .map((link) => link.getAttribute("aria-label") ?? link.textContent),
+    ).toEqual(["orders"]);
     expect(within(row!).getAllByText("—").length).toBeGreaterThan(0);
   });
 });

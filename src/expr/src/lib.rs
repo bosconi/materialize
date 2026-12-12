@@ -29,15 +29,17 @@ pub mod virtual_syntax;
 pub mod visit;
 
 pub use id::{Id, LocalId, SourceInstanceId};
-pub use interpret::{ColumnSpec, ColumnSpecs, Interpreter, ResultSpec, Trace, TraceSummary};
+pub use interpret::{
+    ColumnSpec, ColumnSpecs, Interpretable, Interpreter, ResultSpec, Trace, TraceSummary,
+};
 pub use linear::plan::{MfpPlan, SafeMfpPlan};
 pub use linear::util::{join_permutations, permutation_for_arrangement};
 pub use linear::{MapFilterProject, memoize_expr};
 pub use relation::func::REPEAT_ROW_NAME;
 pub use relation::func::order_aggregate_datums as order_aggregate_datums_exported_for_benchmarking;
 pub use relation::func::{
-    AggregateFunc, AnalyzedRegex, AnalyzedRegexOpts, CaptureGroupDesc, LagLeadType,
-    NaiveOneByOneAggr, OneByOneAggr, TableFunc,
+    AggregateFunc, AnalyzedRegex, AnalyzedRegexOpts, CaptureGroupDesc, ConstantLagLeadArgs,
+    LagLeadType, NaiveOneByOneAggr, OneByOneAggr, TableFunc,
 };
 pub use relation::join_input_mapper::JoinInputMapper;
 pub use relation::{
@@ -49,7 +51,8 @@ pub use relation::{
 pub use scalar::func::{self, BinaryFunc, UnaryFunc, UnmaterializableFunc, VariadicFunc};
 pub use scalar::{
     Columns, DomainLimit, Eval, EvalError, FilterCharacteristics, MirScalarExpr, OptimizableExpr,
-    ProtoDomainLimit, ProtoEvalError, StableEvalError, StableEvalErrorRef, like_pattern,
+    ProtoDomainLimit, ProtoEvalError, StableEvalError, StableEvalErrorRef, func_for_error,
+    like_pattern,
 };
 
 /// A [`MirRelationExpr`] that claims to have been optimized, e.g., by an

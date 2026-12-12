@@ -7,6 +7,8 @@
 // the Business Source License, use of this software will be governed
 // by the Apache License, Version 2.0.
 
+import React from "react";
+
 import { SchemaObject } from "~/api/materialize";
 import {
   relativeDatabasePath,
@@ -45,6 +47,16 @@ export const absoluteMaintainedObjectPath = (
   regionSlug: string,
   objectId: string,
 ) => `${regionPath(regionSlug)}/maintained-objects/${objectId}`;
+
+/** The search param that opens an object's detail drawer on a given tab. */
+export const MAINTAINED_OBJECT_TAB_PARAM = "tab";
+
+/** An object's detail drawer, opened on the tab that holds its critical path. */
+export const absoluteMaintainedObjectFreshnessPath = (
+  regionSlug: string,
+  objectId: string,
+) =>
+  `${absoluteMaintainedObjectPath(regionSlug, objectId)}?${MAINTAINED_OBJECT_TAB_PARAM}=freshness`;
 
 export const relativeClusterPath = (cluster: ClusterPathParams) =>
   `${cluster.id}/${encodeURIComponent(cluster.name)}`;
@@ -162,12 +174,15 @@ export interface WorkflowGraphPathParams {
 
 export function useBuildWorkflowGraphPath() {
   const regionSlug = useRegionSlug();
-  return (params: WorkflowGraphPathParams) =>
-    `${objectExplorerObjectPath(regionSlug, {
-      ...params.databaseObject,
-      objectName: params.databaseObject.name,
-      objectType: params.type,
-    })}/workflow`;
+  return React.useCallback(
+    (params: WorkflowGraphPathParams) =>
+      `${objectExplorerObjectPath(regionSlug, {
+        ...params.databaseObject,
+        objectName: params.databaseObject.name,
+        objectType: params.type,
+      })}/workflow`,
+    [regionSlug],
+  );
 }
 
 export const relativeQueryHistoryPath = (executionId: string) =>
@@ -176,3 +191,21 @@ export const relativeQueryHistoryPath = (executionId: string) =>
 export const newConnectionPath = (regionSlug: string) => {
   return `${regionPath(regionSlug)}/sources/new/connection`;
 };
+
+/** The account-level support page. */
+export const SUPPORT_PAGE_PATH = "/support";
+
+/** The support page with the new ticket form open. */
+export const NEW_SUPPORT_TICKET_PATH = `${SUPPORT_PAGE_PATH}/new`;
+
+/** The support page with one of the user's tickets open. */
+export const SUPPORT_TICKET_PATH = `${SUPPORT_PAGE_PATH}/tickets/:ticketId`;
+
+export const supportTicketPath = (ticketId: string) =>
+  `${SUPPORT_PAGE_PATH}/tickets/${encodeURIComponent(ticketId)}`;
+
+/** The account-level page listing the organization's BYOC stacks. */
+export const BYOC_PATH = "/byoc";
+
+/** The setup wizard for a new BYOC stack. */
+export const BYOC_NEW_STACK_PATH = `${BYOC_PATH}/new`;

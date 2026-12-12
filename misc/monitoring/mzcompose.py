@@ -15,7 +15,8 @@ SERVICES = [
     Service(
         "prometheus",
         {
-            "image": "prom/prometheus:v2.46.0",
+            # renovate: datasource=docker depName=prom/prometheus versioning=docker
+            "image": "prom/prometheus:v3.16.0@sha256:e04987641b57704f408e31f6373ba4138ecf27cb4a165d24aabb6c38fddd0f06",
             "ports": ["9090:9090"],
             "volumes": [
                 "./prometheus.yml:/etc/prometheus/prometheus.yml",
@@ -32,20 +33,23 @@ SERVICES = [
     Service(
         "tempo",
         {
-            "image": "grafana/tempo:2.2.0",
+            # renovate: datasource=docker depName=grafana/tempo versioning=docker
+            "image": "grafana/tempo:3.1.2@sha256:9864b014568ad47fb5e8aab0a7b177c93fd4c0de73d80b2d7375a17cf0b0a731",
             "ports": ["4317:4317", "3200:3200"],
             "volumes": [
                 "./tempo.yml:/etc/tempo.yml",
                 "../../mzdata/tempo:/tmp/tempo",
             ],
             "command": ["-config.file=/etc/tempo.yml"],
+            "user": "root",
             "allow_host_ports": True,
         },
     ),
     Service(
         "grafana",
         {
-            "image": "grafana/grafana:10.0.3",
+            # renovate: datasource=docker depName=grafana/grafana versioning=docker
+            "image": "grafana/grafana:13.4.0@sha256:0dcf4655bb133fe9f477dadc16c89b28d3da234b4598221ea693c391ac0d68b2",
             "ports": ["3000:3000"],
             "environment": [
                 "GF_AUTH_ANONYMOUS_ENABLED=true",

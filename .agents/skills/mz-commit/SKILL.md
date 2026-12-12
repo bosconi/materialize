@@ -10,19 +10,23 @@ description: >
 
 Read `doc/developer/guide-changes.md` for the full conventions on submitting and reviewing changes.
 
-## Pre-commit checklist
+## Pre-push checklist
 
-Before committing, run these and fix any warnings:
+Before pushing a branch for review, run these and fix any warnings. Local
+commits that only checkpoint work in progress need none of this.
 
 1. `bin/fmt` (formats all `.rs`, `.py`, and `.proto` files; takes no file arguments)
 2. `bin/lint` (can error if tools are missing; use `bin/ci-builder run stable bin/lint` as an alternative)
-3. `cargo clippy --all-targets -- -D warnings`
 
-`bin/lint` and clippy do not run rustdoc. When the diff adds imports or edits
+`bin/lint` does not run rustdoc. When the diff adds imports or edits
 doc comments, run the Doctests check on the changed crates (command in the
 mz-debug-ci skill). When a `metric!` definition changed, `bin/lint`
 regenerates `doc/user/data/metrics.yml`. Commit the result, or the "Lint and
 rustfmt" job fails on the diff.
+When a system parameter or dyncfg was added, removed, or changed (name,
+default, description, scope, constraint), run `bin/gen-system-parameter-catalog`
+and commit `src/sql/system-parameters.json`, or the
+`checked_in_catalog_is_current` test in `mz-system-parameter-catalog` fails.
 
 After rebasing onto upstream/main, run `cargo check --workspace --all-targets`
 even when the rebase had no conflicts. Upstream changes can still break the
@@ -38,9 +42,9 @@ Rewrite datadriven test expectations with `REWRITE=1 cargo test ...`.
 ### LIR plan changes: regenerate the schema registry
 
 The stable LIR format lets optimized plans be stored durably and reused, so
-two snapshot tests in `mz-compute-types` pin what a stored plan looks like
-and what it means. Both key off `LIR_VERSION` in
-`src/compute-types/src/plan.rs`.
+two snapshot tests pin what a stored plan looks like and what it means:
+`lir_schema` in `mz-compute-types` and `builtin_registry` in `mz-catalog`.
+Both key off `LIR_VERSION` in `src/compute-types/src/plan.rs`.
 
 `lir_schema` traces the serde schema of everything reachable from
 `LirRelationExpr` into `tests/snapshots/lir_v{LIR_VERSION}.json`. Run it
@@ -60,40 +64,44 @@ the current `LIR_VERSION` has shipped (see below), bump it first so the old
 `lir_v{N}.json` stays in place for migration tooling and the rewrite targets
 a fresh file.
 
-### Scalar function changes: regenerate the function registry
+### Function changes: regenerate the builtin registry
 
 The schema registry sees a plan's shape, not what its functions compute.
-`func_registry` covers that gap for `UnaryFunc`, `BinaryFunc`, and
-`VariadicFunc`. Run it whenever the diff touches
-`src/expr/src/scalar/func.rs` or `src/expr/src/scalar/func/` (including
-`impls/` and `#[sqlfunc]` bodies):
+`builtin_registry` covers that gap for `UnaryFunc`, `BinaryFunc`,
+`VariadicFunc`, `AggregateFunc`, and `TableFunc`. Run it whenever the diff
+touches `src/expr/src/scalar/func.rs`, `src/expr/src/scalar/func/`
+(including `impls/` and `#[sqlfunc]` bodies),
+`src/expr/src/relation/func.rs`, or `src/compute-types/src/plan/reduce.rs`
+(which records each aggregate's reduction type). It also records the SQL of
+SQL-defined builtin functions (`sql_impl_func` in `src/sql/src/func.rs`), so
+run it when those change too:
 
 ```
-cargo test -p mz-compute-types --test func_registry
+cargo test -p mz-catalog --test builtin_registry
 ```
 
 * It fails when a function is added, removed, or has a changed property
-  (nullability, error behavior, monotonicity, output type, sqlfunc
-  signature) or a changed `#[sqlfunc]` body. If the failure names removed or
+  (any field recorded in `builtin_registry.json`) or a changed `#[sqlfunc]`
+  body. If the failure names removed or
   changed functions, or a body change that alters results, settle the
   `LIR_VERSION` question below **before** regenerating. A rewrite at the old
-  version overwrites that version's entry in `func_registry_digests.json`
+  version overwrites that version's entry in `builtin_registry_digests.json`
   instead of adding a new one, no later check catches it, and that entry is
   the only key back into git history for what the shipped version's
   functions meant. Once the version is settled, regenerate the checked-in
-  snapshots and review the diff under `src/compute-types/tests/snapshots/`:
+  snapshots and review the diff under `src/catalog/tests/snapshots/`:
 
   ```
-  REWRITE=1 cargo test -p mz-compute-types --test func_registry
+  REWRITE=1 cargo test -p mz-catalog --test builtin_registry
   ```
 
-  Never hand-edit `func_registry*.json`. The test rebuilds the registry and
+  Never hand-edit `builtin_registry*.json`. The test rebuilds the registry and
   compares it against all three files, so an edit fails it.
 * **New function with a payload** (any variant that carries data, e.g. a
   target type, a regex, a scale): the registry build panics naming the
   variant. Add a representative `Sample` to `unary_samples()`,
-  `binary_samples()`, or `variadic_samples()` in
-  `src/expr/src/scalar/func/registry.rs`. If a property depends on the
+  `binary_samples()`, `variadic_samples()`, `aggregate_samples()`, or
+  `table_samples()` in `src/expr/src/scalar/func/registry.rs`. If a property depends on the
   payload (e.g. a cast only errors when it has a scale), add a second sample
   with `.labeled("...")` covering the other branch. Payload-free variants and
   plain `#[sqlfunc]` functions need no sample.
@@ -154,8 +162,12 @@ Never regenerate the entire Cargo.lock — bare `cargo update` bumps every semve
 * Work against the `main` branch of `MaterializeInc/materialize`.
 * Push branches to your fork.
 * Pull requests target `main` on `MaterializeInc/materialize`.
+* The QA LLM review skips draft PRs unless they carry the `llm-review` label. For drafts aimed at being reviewed by humans and eventually merged use the label.
 * Each PR should contain one semantic change.
 * Put non-trivial user docs for a new feature in a separate PR. See "Adding documentation for new features" in `doc/user/README.md`.
+* Open PRs as drafts (`gh pr create --draft`, or `draft: true` through the GitHub MCP).
+  Mark a PR ready for review only when the user explicitly asks.
+  Request reviewers only when asked, and only the ones the user names, see [Agent-authored changes](/doc/developer/guide-changes.md#agent-authored-changes).
 
 ## Splitting large branches
 

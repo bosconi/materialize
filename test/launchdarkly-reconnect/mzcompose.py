@@ -45,7 +45,8 @@ SERVICES = [
     DockerService(
         name=MOCK_HOST,
         config={
-            "image": "python:3.12-slim",
+            # renovate: datasource=docker depName=python versioning=docker
+            "image": "python:3.15-slim@sha256:b70a7fb3e60ceaf202ec9643be7d05cfddd334840ec58c54cda64242d743e41d",
             "volumes": ["./mock_ld.py:/app/mock_ld.py"],
             "command": ["python3", "-u", "/app/mock_ld.py"],
             "ports": [MOCK_PORT],

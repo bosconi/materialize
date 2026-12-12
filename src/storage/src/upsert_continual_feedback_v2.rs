@@ -35,22 +35,22 @@
 //!    `(key, time)` via the `UpsertDiff` Semigroup, keeping the update with
 //!    the highest order key (latest source offset), through amortized
 //!    geometric merging as data is pushed in, and cold stash state leaves RSS
-//!    through the flavor's spill path (see below). This bounds resident
+//!    through the buffer pool (see below). This bounds resident
 //!    memory even during large source snapshots.
 //!
 //! 2. **Read persist frontier.** Check the probe on the persist arrangement
 //!    to learn which times have been committed. When the persist frontier
 //!    reaches the resume upper, rehydration is complete.
 //!
-//! 3. **Seal & drain.** Seal the batcher just past the persist frontier
-//!    (capped at the input frontier, see `seal_upper`) to extract
+//! 3. **Extract & drain.** Extract from the batcher just past the persist
+//!    frontier (capped at the input frontier, see `seal_upper`) all
 //!    source-finalized entries as sorted, consolidated chunks. Each entry is
 //!    classified:
 //!    - **Eligible** (at the persist frontier): the persist trace has the
 //!      correct "before" state for this time. Look up the old value in the
 //!      feedback arrangement, emit a retraction if present, and emit the new
 //!      value.
-//!    - **Ineligible** (above the persist frontier, below the seal upper):
+//!    - **Ineligible** (above the persist frontier, below the extract upper):
 //!      persist hasn't caught up yet. Push back into the batcher for the next
 //!      iteration.
 //!    - **Already persisted** (below the persist frontier): some writer has
@@ -63,23 +63,13 @@
 //!    back as ineligible). Drop the capability entirely when the batcher is
 //!    empty.
 //!
-//! ## Stash flavors
+//! ## Stash and feedback arrangement
 //!
-//! [`UpsertStashFlavor`], resolved from `enable_upsert_chunked_stash` at
-//! operator construction, selects between two instantiations of the same
-//! loop:
-//!
-//! * **Chunked**: the stash is differential's chunk merge batcher over
-//!   time-major `ColumnChunk`s and the feedback arrangement is a spine of
-//!   chunk batches. Committed chunk bodies spill to the process buffer pool,
-//!   the drain loads sealed chunks one at a time, and prior state comes back
-//!   through bulk probes of the trace's batches.
-//! * **Paged**: the stash is the paged columnar merge batcher and the
-//!   feedback arrangement is a `ValRowSpine`. Cold chains page out of RSS
-//!   through the storage-owned column pager, and prior state comes back
-//!   through a trace cursor.
-//!
-//! Both flavors' spill paths are gated by `enable_upsert_paged_spill`.
+//! The stash is differential's chunk merge batcher over time-major
+//! `ColumnChunk`s and the feedback arrangement is a spine of chunk batches.
+//! Committed chunk bodies spill to the process buffer pool, gated by
+//! `enable_upsert_paged_spill`. The drain loads sealed chunks one at a time,
+//! and prior state comes back through bulk probes of the trace's batches.
 //!
 //! ## Eligibility condition (total order)
 //!
@@ -95,21 +85,19 @@ use std::fmt::Debug;
 use differential_dataflow::hashable::Hashable;
 use differential_dataflow::operators::arrange::agent::TraceAgent;
 use differential_dataflow::operators::arrange::arrangement::{Arranged, arrange_core};
-use differential_dataflow::trace::chunk::{ChunkBatcher, ChunkBuilder};
-use differential_dataflow::trace::{BatchReader, Batcher, TraceReader};
+use differential_dataflow::trace::TraceReader;
+use differential_dataflow::trace::chunk::ChunkBatcher;
+use differential_dataflow::trace::implementations::merge_batcher::MergeBatcher;
+use differential_dataflow::trace::implementations::spine_fueled::SpineBatch;
 use differential_dataflow::{AsCollection, VecCollection};
-use mz_dyncfg::ConfigSet;
 use mz_ore::cast::CastFrom;
 use mz_repr::{Diff, GlobalId, Row};
-use mz_row_spine::{FundedValRowSpine, ValRowColPagedBuilder};
-use mz_storage_types::dyncfgs::ENABLE_UPSERT_CHUNKED_STASH;
 use mz_storage_types::errors::{DataflowError, EnvelopeError};
 use mz_timely_util::builder_async::{
-    AsyncOutputHandle, Event as AsyncEvent, OperatorBuilder as AsyncOperatorBuilder,
-    PressOnDropButton,
+    AsyncOutputHandle, ButtonHandle, Event as AsyncEvent, OperatorBuilder as AsyncOperatorBuilder,
+    PressOnDropButton, sole_capability,
 };
 use mz_timely_util::columnar::chunk::{ChunkChunker, StorageSpill};
-use mz_timely_util::columnar::merge_batcher::PagedChunker;
 use mz_timely_util::containers::stack::FueledBuilder;
 use std::convert::Infallible;
 use timely::container::CapacityContainerBuilder;
@@ -126,8 +114,8 @@ use crate::upsert::UpsertKey;
 use crate::upsert::UpsertSourceTime;
 use crate::upsert::UpsertValue;
 
-use self::feedback::{FeedbackChunk, FeedbackSpine, UpsertFeedbackBatcher, encode_feedback};
-use self::stash::{ChunkedArm, PagedArm, UpsertDiff, UpsertStashArm, UpsertUpdate, seal_upper};
+use self::feedback::{FeedbackChunk, FeedbackSpine, encode_feedback};
+use self::stash::{ChunkedArm, UpsertDiff, UpsertStashArm, UpsertUpdate, seal_upper};
 
 #[cfg(feature = "fuzzing")]
 pub use self::feedback::datum_seq_to_upsert_value;
@@ -138,34 +126,6 @@ mod feedback;
 mod stash;
 #[cfg(test)]
 mod tests;
-
-/// Which stash and feedback-arrangement representation the upsert-v2
-/// operator instantiates. The two flavors run the same operator loop; they
-/// differ in the batcher, the feedback trace, and how the drain reads prior
-/// state. See the module docs for the comparison.
-#[derive(Clone, Copy, Debug)]
-pub enum UpsertStashFlavor {
-    /// Paged columnar merge batcher stash, `ValRowSpine` feedback
-    /// arrangement, cursor-based drain. Spills through the storage-owned
-    /// column pager.
-    Paged,
-    /// Chunk merge batcher stash, chunk-spine feedback arrangement,
-    /// bulk-probe drain. Spills through the process buffer pool.
-    Chunked,
-}
-
-impl UpsertStashFlavor {
-    /// Resolve the flavor from the replica's config set. Call this once per
-    /// source at operator construction time, so a dataflow keeps one flavor
-    /// for its whole life even if the flag flips underneath it.
-    pub fn from_config(config: &ConfigSet) -> Self {
-        if ENABLE_UPSERT_CHUNKED_STASH.get(config) {
-            Self::Chunked
-        } else {
-            Self::Paged
-        }
-    }
-}
 
 /// The operator's data-output handle. A fueled `Vec` builder so the drain can
 /// `give_fueled` each emitted update and yield to timely under large snapshot
@@ -185,11 +145,10 @@ type UpsertOutputHandle<T> =
 ///   2. **Persist input** — feedback of the operator's own output, read back
 ///      from persist.  Arranged into a trace for prior-value lookups.
 ///
-/// `flavor` selects the stash and feedback-arrangement representation; see
-/// the module docs.
+/// Source statistics stop once `stats_shutdown` reports its button pressed
+/// on this worker. The caller holds that button with the ingestion's tokens.
 #[allow(clippy::disallowed_methods)]
 pub fn upsert_inner<'scope, T, FromTime>(
-    flavor: UpsertStashFlavor,
     input: VecCollection<'scope, T, (UpsertKey, Option<UpsertValue>, FromTime), Diff>,
     key_indices: Vec<usize>,
     resume_upper: Antichain<T>,
@@ -198,6 +157,7 @@ pub fn upsert_inner<'scope, T, FromTime>(
     persist_token: Option<Vec<PressOnDropButton>>,
     upsert_metrics: UpsertMetrics,
     source_config: crate::source::SourceExportCreationConfig,
+    stats_shutdown: ButtonHandle,
 ) -> (
     VecCollection<'scope, T, Result<Row, DataflowError>, Diff>,
     StreamVec<'scope, T, (Option<GlobalId>, HealthStatusUpdate)>,
@@ -208,75 +168,43 @@ where
     T: Timestamp + TotalOrder + Sync,
     T: Refines<mz_repr::Timestamp> + differential_dataflow::lattice::Lattice,
     T: columnation::Columnation,
-    T: columnar::Columnar + Default,
+    T: mz_timely_util::columnar::chunk::PoolColumnar + Default,
     for<'a> columnar::Ref<'a, T>: Copy + Ord,
     FromTime: Debug + timely::ExchangeData + Clone + Ord + Sync,
     FromTime: UpsertSourceTime,
 {
-    // The feedback keying and encoding are flavor-independent; the
-    // arrangement they feed is not, so each arm names its own arrange types
-    // and hands the arrangement to the shared operator loop.
     let encoded = encode_feedback(
         persist_ok,
         persist_err,
         key_indices,
         source_config.source_statistics.clone(),
+        stats_shutdown,
     );
-    match flavor {
-        UpsertStashFlavor::Chunked => {
-            // Chains and sealed batches alike are `FeedbackChunk`s whose
-            // bodies spill to the buffer pool, behind the same storage spill
-            // gate as the source stash.
-            let persist_arranged = arrange_core::<
-                _,
-                _,
-                ChunkChunker<(UpsertKey, Row), T, Diff, StorageSpill>,
-                ChunkBatcher<FeedbackChunk<T>>,
-                ChunkBuilder<FeedbackChunk<T>>,
-                FeedbackSpine<T>,
-            >(encoded, Pipeline, "Persist feedback");
-            build_upsert_operator::<ChunkedArm, _, _>(
-                input,
-                resume_upper,
-                persist_arranged,
-                persist_token,
-                upsert_metrics,
-                source_config,
-            )
-        }
-        UpsertStashFlavor::Paged => {
-            // The batcher routes its spine input through the storage-owned
-            // pager, paging cold feedback chains out of RSS, while
-            // `ValRowSpine` keeps keys in a columnation arena (`UpsertKey`
-            // is fixed-size `[u8; 32]`) and values as packed `Row` bytes in
-            // a `DatumContainer`.
-            let persist_arranged = arrange_core::<
-                _,
-                _,
-                PagedChunker<((UpsertKey, Row), T, Diff)>,
-                UpsertFeedbackBatcher<T>,
-                ValRowColPagedBuilder<UpsertKey, T, Diff>,
-                FundedValRowSpine<UpsertKey, T, Diff>,
-            >(encoded, Pipeline, "Persist feedback");
-            build_upsert_operator::<PagedArm, _, _>(
-                input,
-                resume_upper,
-                persist_arranged,
-                persist_token,
-                upsert_metrics,
-                source_config,
-            )
-        }
-    }
+    // Chains and sealed batches alike are `FeedbackChunk`s whose bodies spill
+    // to the buffer pool, behind the same storage spill gate as the source
+    // stash.
+    let persist_arranged = arrange_core::<
+        _,
+        _,
+        ChunkBatcher<ChunkChunker<(UpsertKey, Row), T, Diff, StorageSpill>, FeedbackChunk<T>>,
+        FeedbackSpine<T>,
+    >(encoded, Pipeline, "Persist feedback", MergeBatcher::new);
+    build_upsert_operator::<ChunkedArm, _, _>(
+        input,
+        resume_upper,
+        persist_arranged,
+        persist_token,
+        upsert_metrics,
+        source_config,
+    )
 }
 
-/// The flavor-independent upsert-v2 operator loop, generic over an
-/// [`UpsertStashArm`].
+/// The upsert-v2 operator loop, generic over an [`UpsertStashArm`].
 ///
 /// Consumes the source input and the arranged persist feedback (constructed
-/// per flavor by [`upsert_inner`]) and drives the ingest / seal / drain /
-/// capability loop described in the module docs, calling through the arm at
-/// the few points where the flavors diverge.
+/// by [`upsert_inner`]) and drives the ingest / seal / drain / capability
+/// loop described in the module docs, calling through the arm for the stash
+/// and the drain.
 #[allow(clippy::disallowed_methods)]
 fn build_upsert_operator<'scope, A, T, FromTime>(
     input: VecCollection<'scope, T, (UpsertKey, Option<UpsertValue>, FromTime), Diff>,
@@ -296,7 +224,7 @@ where
     T: Timestamp + TotalOrder + Sync,
     T: Refines<mz_repr::Timestamp> + differential_dataflow::lattice::Lattice,
     T: columnation::Columnation,
-    T: columnar::Columnar + Default,
+    T: mz_timely_util::columnar::chunk::PoolColumnar + Default,
     for<'a> columnar::Ref<'a, T>: Copy + Ord,
     FromTime: Debug + timely::ExchangeData + Clone + Ord + Sync,
     FromTime: UpsertSourceTime,
@@ -344,8 +272,7 @@ where
         // Source stash. The batcher maintains geometrically-sized sorted
         // chains and consolidates via the UpsertDiff Semigroup as data is
         // pushed in, bounding memory to O(unique key-time pairs) even during
-        // large initial snapshots. How cold stash state leaves RSS is
-        // flavor-specific; see the arm impls.
+        // large initial snapshots.
         let mut batcher = A::new_batcher();
         // The chunker sorts and consolidates raw input into the chunks the
         // batcher consumes.
@@ -370,7 +297,7 @@ where
         // Main operator loop. Each iteration performs four steps:
         //   Step 1: Ingest source data into the batcher.
         //   Step 2: Read the persist frontier and update rehydration state.
-        //   Step 3: Seal the batcher, drain eligible entries, push back the rest.
+        //   Step 3: Extract from the batcher, drain eligible entries, push back the rest.
         //   Step 4: Manage the output capability.
         loop {
             // Block until woken by source input or a persist frontier advance.
@@ -380,7 +307,9 @@ where
                     while let Some(event) = persist_wakeup.next_sync() {
                         if let AsyncEvent::Data(_, batches) = event {
                             for batch in batches {
-                                mz_timely_util::columnar::chunk::metrics::record_batch(batch.len());
+                                mz_timely_util::columnar::chunk::metrics::record_batch(
+                                    batch.inner.as_ref().map_or(0, SpineBatch::len),
+                                );
                             }
                         }
                     }
@@ -394,6 +323,7 @@ where
             while let Some(event) = input.next_sync() {
                 match event {
                     AsyncEvent::Data(cap, data) => {
+                        let cap = sole_capability(&cap).clone();
                         let mut pushed_any = false;
                         for ((key, value, from_time), ts, diff) in data {
                             assert!(diff.is_positive(), "invalid upsert input");
@@ -469,21 +399,21 @@ where
                 prev_persist_upper = persist_upper.clone();
             }
 
-            // Step 3: Seal & drain.
-            // Seal the batcher at `seal_upper`, just past persist_upper and at
-            // most input_upper, to extract source-finalized entries as sorted,
-            // consolidated chunks. The seal merges all internal chains and
-            // splits by time: entries below the seal upper are extracted, the
-            // rest stay in the batcher.
+            // Step 3: Extract & drain.
+            // Extract from the batcher at `seal_upper`, just past
+            // persist_upper and at most input_upper, all source-finalized
+            // entries as sorted, consolidated chunks. The extract merges all
+            // internal chains and splits by time: entries below the extract
+            // upper are extracted, the rest stay in the batcher.
             //
             // Extracted entries are partitioned into:
             //   - Eligible (ts == persist_upper): processed now via a
             //     prior-value lookup in the persist trace.
-            //   - Ineligible (persist_upper < ts < seal upper): persist
+            //   - Ineligible (persist_upper < ts < extract upper): persist
             //     hasn't caught up yet, so pushed back into the batcher.
             //
-            // We skip the seal entirely unless an eligible entry is at all
-            // possible. `seal` merges all chains regardless of how much it
+            // We skip the extract entirely unless an eligible entry is at all
+            // possible. `extract` merges all chains regardless of how much it
             // extracts, so calling it when nothing can be processed makes
             // the operator quadratic in the number of wakeups (a real
             // pathology during upstream snapshots and during rehydration
@@ -510,11 +440,14 @@ where
                 && PartialOrder::less_than(&persist_upper, &input_upper)
             {
                 // Step 1 already consolidated `push_buffer` through the chunker
-                // (which readies a complete chunk per `push_into`), so the
-                // chunker holds nothing pending here and we can seal directly.
-                let (sealed, _description) = batcher.seal(seal_upper(&persist_upper, &input_upper));
-                // Frontier of data remaining in the batcher (ts >= seal upper).
-                let remaining_frontier = batcher.frontier().to_owned();
+                // (which readies a complete chunk per `push_into`) and pushed
+                // those chunks into the batcher, so we can extract directly.
+                // `remaining_frontier` bounds the data left behind (ts >= the
+                // extract upper).
+                let (sealed, remaining_frontier) = A::extract(
+                    &mut batcher,
+                    seal_upper(&persist_upper, &input_upper).borrow(),
+                );
 
                 let mut ineligible = Vec::new();
                 // The drain emits eligible output directly through

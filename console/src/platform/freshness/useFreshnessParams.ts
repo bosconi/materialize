@@ -59,9 +59,9 @@ export function parseTimePeriod(raw: string | null): number | null {
  * A predicate the menu offers, or null.
  *
  * NOTE: `Object.hasOwn` for the same reason as `parseTimePeriod`, and the
- * failure here is quieter. `?exceeded=toString` passed an `in` check and then
- * fell through `statFor` to p90, so the page judged by one statistic while the
- * menu named another.
+ * failure here is quieter. `?exceeded=toString` passes an `in` check, and
+ * `statFor` would then judge every row by an inherited method instead of a
+ * statistic.
  */
 export function parsePredicate(raw: string | null): Predicate | null {
   return raw !== null && Object.hasOwn(PREDICATE_LABELS, raw)
@@ -126,6 +126,25 @@ export function withScope(
   return next;
 }
 
+/**
+ * The search string carrying only the Time range, Object types, threshold and
+ * statistic in `params`, or none when they are all at their defaults.
+ */
+export function freshnessControlsSearch(params: URLSearchParams): string {
+  const next = new URLSearchParams();
+  for (const key of [
+    TIME_PERIOD_SEARCH_PARAM_KEY,
+    OBJECT_TYPE_SEARCH_PARAM,
+    THRESHOLD_SEARCH_PARAM,
+    PREDICATE_SEARCH_PARAM,
+  ]) {
+    const value = params.get(key);
+    if (value !== null) next.set(key, value);
+  }
+  const search = next.toString();
+  return search === "" ? "" : `?${search}`;
+}
+
 export interface FreshnessParams {
   scope: FreshnessScope;
   clusterId: string | null;
@@ -152,7 +171,12 @@ export interface FreshnessParams {
  * "look at this". Replacing rather than pushing keeps dragging the threshold
  * from filling the back button with history.
  */
-export function useFreshnessParams(): FreshnessParams {
+export function useFreshnessParams({
+  defaultTimePeriodMinutes = DEFAULT_TIME_PERIOD_MINUTES,
+}: {
+  /** The time period when the URL names none the selector offers. */
+  defaultTimePeriodMinutes?: number;
+} = {}): FreshnessParams {
   const [searchParams, setSearchParams] = useSearchParams();
 
   const clear = (key: string) =>
@@ -210,7 +234,7 @@ export function useFreshnessParams(): FreshnessParams {
       DEFAULT_THRESHOLD_MS,
     timePeriodMinutes:
       parseTimePeriod(searchParams.get(TIME_PERIOD_SEARCH_PARAM_KEY)) ??
-      DEFAULT_TIME_PERIOD_MINUTES,
+      defaultTimePeriodMinutes,
     predicate:
       parsePredicate(searchParams.get(PREDICATE_SEARCH_PARAM)) ?? "peak",
     objectTypes,

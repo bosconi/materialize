@@ -1100,8 +1100,6 @@ impl StorageCollectionsImpl {
         as_of: Timestamp,
         txns_read: &TxnsRead<Timestamp>,
     ) -> BoxFuture<'static, Result<SourceDataStream, StorageError>> {
-        use futures::stream::StreamExt;
-
         let metadata = match self.collection_metadata(id) {
             Ok(metadata) => metadata.clone(),
             Err(e) => return async { Err(e.into()) }.boxed(),
@@ -1111,6 +1109,18 @@ impl StorageCollectionsImpl {
             txns_read.clone()
         });
         let persist = Arc::clone(&self.persist);
+        Self::snapshot_and_stream_inner(persist, metadata, id, as_of, txns_read)
+    }
+
+    /// [Self::snapshot_and_stream] without `self`, so tests can call it.
+    fn snapshot_and_stream_inner(
+        persist: Arc<PersistClientCache>,
+        metadata: CollectionMetadata,
+        id: GlobalId,
+        as_of: Timestamp,
+        txns_read: Option<TxnsRead<Timestamp>>,
+    ) -> BoxFuture<'static, Result<SourceDataStream, StorageError>> {
+        use futures::stream::StreamExt;
 
         async move {
             let mut read_handle = Self::read_handle_for_snapshot(persist, &metadata, id).await?;
@@ -1135,7 +1145,19 @@ impl StorageCollectionsImpl {
             };
 
             // Map our stream, unwrapping Persist internal errors.
-            let stream = stream.map(|((data, _v), t, d)| (data, t, d)).boxed();
+            //
+            // The stream fetches parts lazily, after this function returns, so it
+            // must own `read_handle`. Dropping the handle expires the reader, which
+            // releases its seqno hold, and GC can then delete parts the stream has
+            // yet to fetch. That fetch finds the reader gone and halts as a lost
+            // lease. The closure only references `read_handle` to move it into the
+            // stream: don't remove it as unused.
+            let stream = stream
+                .map(move |((data, _v), t, d)| {
+                    let _read_handle = &read_handle;
+                    (data, t, d)
+                })
+                .boxed();
             Ok(stream)
         }
         .boxed()
@@ -1920,185 +1942,232 @@ impl StorageCollections for StorageCollectionsImpl {
             _ => DependencyOrder::Collection(*id),
         });
 
-        // We hold this lock for a very short amount of time, just doing some
-        // hashmap inserts and unbounded channel sends.
-        let mut self_collections = self.collections.lock().expect("lock poisoned");
+        // Reported after the lock is released, since an ingestion export's
+        // violation needs a persist read to confirm.
+        let dependency_violations = {
+            // We hold this lock for a very short amount of time, just doing some
+            // hashmap inserts and unbounded channel sends.
+            let mut self_collections = self.collections.lock().expect("lock poisoned");
+            let mut dependency_violations = Vec::new();
 
-        for (id, description, write_handle, since_handle, metadata) in to_register {
-            let write_frontier = write_handle.upper();
-            let data_shard_since = since_handle.since().clone();
+            for (id, description, write_handle, since_handle, metadata) in to_register {
+                let write_frontier = write_handle.upper();
+                let data_shard_since = since_handle.since().clone();
 
-            // Determine if this collection has any dependencies.
-            let storage_dependencies =
-                Self::determine_collection_dependencies(&*self_collections, id, &description)?;
+                // Determine if this collection has any dependencies.
+                let storage_dependencies =
+                    Self::determine_collection_dependencies(&*self_collections, id, &description)?;
 
-            // Determine the initial since of the collection.
-            let initial_since = match storage_dependencies
-                .iter()
-                .at_most_one()
-                .expect("should have at most one dependency")
-            {
-                Some(dep) => {
-                    let dependency_collection = self_collections
-                        .get(dep)
-                        .ok_or(StorageError::IdentifierMissing(*dep))?;
-                    let dependency_since = dependency_collection.implied_capability.clone();
-
-                    // If an item has a dependency, its initial since must be
-                    // advanced as far as its dependency, i.e. a dependency's
-                    // since may never be in advance of its dependents.
-                    //
-                    // We have to do this every time we initialize the
-                    // collection, though––the invariant might have been upheld
-                    // correctly in the previous epoch, but the
-                    // `data_shard_since` might not have compacted and, on
-                    // establishing a new persist connection, still have data we
-                    // said _could_ be compacted.
-                    if PartialOrder::less_than(&data_shard_since, &dependency_since) {
-                        // The dependency since cannot be beyond the dependent
-                        // (our) upper unless the collection is new. In
-                        // practice, the depdenency is the remap shard of a
-                        // source (export), and if the since is allowed to
-                        // "catch up" to the upper, that is `upper <= since`, a
-                        // restarting ingestion cannot differentiate between
-                        // updates that have already been written out to the
-                        // backing persist shard and updates that have yet to be
-                        // written. We would write duplicate updates.
-                        //
-                        // If this check fails, it means that the read hold
-                        // installed on the dependency was probably not upheld
-                        // –– if it were, the dependency's since could not have
-                        // advanced as far the dependent's upper.
-                        //
-                        // We don't care about the dependency since when the
-                        // write frontier is empty. In that case, no-one can
-                        // write down any more updates.
-                        // This invariant applies to remap dependencies. A `primary`
-                        // dependency is another version of the same shard, whose since can
-                        // validly equal the dependent's upper.
-                        if description.primary.is_none() {
-                            mz_ore::soft_assert_or_log!(
-                                write_frontier.elements() == &[Timestamp::MIN]
-                                    || write_frontier.is_empty()
-                                    || PartialOrder::less_than(&dependency_since, write_frontier),
-                                "dependency ({dep}) since has advanced past dependent ({id}) upper \n
-                                dependent ({id}): since {:?}, upper {:?} \n
-                                dependency ({dep}): since {:?}",
-                                data_shard_since,
-                                write_frontier,
-                                dependency_since
-                            );
-                        }
-
-                        dependency_since
-                    } else {
-                        data_shard_since
-                    }
-                }
-                None => data_shard_since,
-            };
-
-            // Determine the time dependence of the collection.
-            let time_dependence = {
-                use DataSource::*;
-                if let Some(timeline) = &description.timeline
-                    && *timeline != Timeline::EpochMilliseconds
+                // Determine the initial since of the collection.
+                let initial_since = match storage_dependencies
+                    .iter()
+                    .at_most_one()
+                    .expect("should have at most one dependency")
                 {
-                    // Only the epoch timeline follows wall-clock.
-                    None
-                } else {
-                    match &description.data_source {
-                        Ingestion(ingestion) => {
-                            use GenericSourceConnection::*;
-                            match ingestion.desc.connection {
-                                // Kafka, Postgres, MySql, and SQL Server sources all
-                                // follow wall clock.
-                                Kafka(_) | Postgres(_) | MySql(_) | SqlServer(_) => {
-                                    Some(TimeDependence::default())
-                                }
-                                // Load generators not further specified.
-                                LoadGenerator(_) => None,
+                    Some(dep) => {
+                        let dependency_collection = self_collections
+                            .get(dep)
+                            .ok_or(StorageError::IdentifierMissing(*dep))?;
+                        let dependency_since = dependency_collection.implied_capability.clone();
+
+                        // If an item has a dependency, its initial since must be
+                        // advanced as far as its dependency, i.e. a dependency's
+                        // since may never be in advance of its dependents.
+                        //
+                        // We have to do this every time we initialize the
+                        // collection, though––the invariant might have been upheld
+                        // correctly in the previous epoch, but the
+                        // `data_shard_since` might not have compacted and, on
+                        // establishing a new persist connection, still have data we
+                        // said _could_ be compacted.
+                        if PartialOrder::less_than(&data_shard_since, &dependency_since) {
+                            // The dependency since cannot be beyond the dependent
+                            // (our) upper unless the collection is new. In
+                            // practice, the depdenency is the remap shard of a
+                            // source (export), and if the since is allowed to
+                            // "catch up" to the upper, that is `upper <= since`, a
+                            // restarting ingestion cannot differentiate between
+                            // updates that have already been written out to the
+                            // backing persist shard and updates that have yet to be
+                            // written. We would write duplicate updates.
+                            //
+                            // If this check fails, it means that the read hold
+                            // installed on the dependency was probably not upheld
+                            // –– if it were, the dependency's since could not have
+                            // advanced as far the dependent's upper.
+                            //
+                            // We don't care about the dependency since when the
+                            // write frontier is empty. In that case, no-one can
+                            // write down any more updates.
+                            // This invariant applies to remap dependencies. A `primary`
+                            // dependency is another version of the same shard, whose since can
+                            // validly equal the dependent's upper.
+                            if description.primary.is_none()
+                                && write_frontier.elements() != &[Timestamp::MIN]
+                                && !write_frontier.is_empty()
+                                && !PartialOrder::less_than(&dependency_since, write_frontier)
+                            {
+                                dependency_violations.push(DependencyViolation {
+                                    id,
+                                    dependency: *dep,
+                                    data_shard_since: data_shard_since.clone(),
+                                    write_frontier: write_frontier.clone(),
+                                    dependency_since: dependency_since.clone(),
+                                    ingestion_export: matches!(
+                                        description.data_source,
+                                        DataSource::IngestionExport { .. }
+                                    )
+                                    .then(|| metadata.clone()),
+                                });
                             }
+
+                            dependency_since
+                        } else {
+                            data_shard_since
                         }
-                        IngestionExport { ingestion_id, .. } => {
-                            let c = self_collections.get(ingestion_id).expect("known to exist");
-                            c.time_dependence.clone()
-                        }
-                        // Introspection, other, progress, table, and webhook sources follow wall clock.
-                        Introspection(_) | Progress | Table { .. } | Webhook { .. } => {
-                            Some(TimeDependence::default())
-                        }
-                        // Materialized views, etc, aren't managed by storage.
-                        Other => None,
-                        Sink { .. } => None,
                     }
-                }
-            };
+                    None => data_shard_since,
+                };
 
-            let ingestion_remap_collection_id = match &description.data_source {
-                DataSource::Ingestion(desc) => Some(desc.remap_collection_id),
-                _ => None,
-            };
-
-            let mut collection_state = CollectionState::new(
-                description.primary,
-                time_dependence,
-                ingestion_remap_collection_id,
-                initial_since,
-                write_frontier.clone(),
-                storage_dependencies,
-                metadata.clone(),
-            );
-
-            // Install the collection state in the appropriate spot.
-            match &description.data_source {
-                DataSource::Introspection(_) => {
-                    self_collections.insert(id, collection_state);
-                }
-                DataSource::Webhook => {
-                    self_collections.insert(id, collection_state);
-                }
-                DataSource::IngestionExport { .. } => {
-                    self_collections.insert(id, collection_state);
-                }
-                DataSource::Table => {
-                    // See comment on self.initial_txn_upper on why we're doing
-                    // this.
-                    if is_in_txns(id, &metadata)
-                        && PartialOrder::less_than(
-                            &collection_state.write_frontier,
-                            &self.initial_txn_upper,
-                        )
+                // Determine the time dependence of the collection.
+                let time_dependence = {
+                    use DataSource::*;
+                    if let Some(timeline) = &description.timeline
+                        && *timeline != Timeline::EpochMilliseconds
                     {
-                        // We could try and be cute and use the join of the txn
-                        // upper and the table upper. But that has more
-                        // complicated reasoning for why it is or isn't correct,
-                        // and we're only dealing with totally ordered times
-                        // here.
-                        collection_state
-                            .write_frontier
-                            .clone_from(&self.initial_txn_upper);
+                        // Only the epoch timeline follows wall-clock.
+                        None
+                    } else {
+                        match &description.data_source {
+                            Ingestion(ingestion) => {
+                                use GenericSourceConnection::*;
+                                match ingestion.desc.connection {
+                                    // Kafka, Postgres, MySql, and SQL Server sources all
+                                    // follow wall clock.
+                                    Kafka(_) | Postgres(_) | MySql(_) | SqlServer(_) => {
+                                        Some(TimeDependence::default())
+                                    }
+                                    // Load generators not further specified.
+                                    LoadGenerator(_) => None,
+                                }
+                            }
+                            IngestionExport { ingestion_id, .. } => {
+                                let c = self_collections.get(ingestion_id).expect("known to exist");
+                                c.time_dependence.clone()
+                            }
+                            // Introspection, other, progress, table, and webhook sources follow wall clock.
+                            Introspection(_) | Progress | Table { .. } | Webhook { .. } => {
+                                Some(TimeDependence::default())
+                            }
+                            // Materialized views, etc, aren't managed by storage.
+                            Other => None,
+                            Sink { .. } => None,
+                        }
                     }
-                    self_collections.insert(id, collection_state);
+                };
+
+                let ingestion_remap_collection_id = match &description.data_source {
+                    DataSource::Ingestion(desc) => Some(desc.remap_collection_id),
+                    _ => None,
+                };
+
+                let mut collection_state = CollectionState::new(
+                    description.primary,
+                    time_dependence,
+                    ingestion_remap_collection_id,
+                    initial_since,
+                    write_frontier.clone(),
+                    storage_dependencies,
+                    metadata.clone(),
+                );
+
+                // Install the collection state in the appropriate spot.
+                match &description.data_source {
+                    DataSource::Introspection(_) => {
+                        self_collections.insert(id, collection_state);
+                    }
+                    DataSource::Webhook => {
+                        self_collections.insert(id, collection_state);
+                    }
+                    DataSource::IngestionExport { .. } => {
+                        self_collections.insert(id, collection_state);
+                    }
+                    DataSource::Table => {
+                        // See comment on self.initial_txn_upper on why we're doing
+                        // this.
+                        if is_in_txns(id, &metadata)
+                            && PartialOrder::less_than(
+                                &collection_state.write_frontier,
+                                &self.initial_txn_upper,
+                            )
+                        {
+                            // We could try and be cute and use the join of the txn
+                            // upper and the table upper. But that has more
+                            // complicated reasoning for why it is or isn't correct,
+                            // and we're only dealing with totally ordered times
+                            // here.
+                            collection_state
+                                .write_frontier
+                                .clone_from(&self.initial_txn_upper);
+                        }
+                        self_collections.insert(id, collection_state);
+                    }
+                    DataSource::Progress | DataSource::Other => {
+                        self_collections.insert(id, collection_state);
+                    }
+                    DataSource::Ingestion(_) => {
+                        self_collections.insert(id, collection_state);
+                    }
+                    DataSource::Sink { .. } => {
+                        self_collections.insert(id, collection_state);
+                    }
                 }
-                DataSource::Progress | DataSource::Other => {
-                    self_collections.insert(id, collection_state);
-                }
-                DataSource::Ingestion(_) => {
-                    self_collections.insert(id, collection_state);
-                }
-                DataSource::Sink { .. } => {
-                    self_collections.insert(id, collection_state);
-                }
+
+                self.register_handles(id, is_in_txns(id, &metadata), since_handle, write_handle);
+
+                // If this collection has a dependency, install a read hold on it.
+                self.install_collection_dependency_read_holds_inner(&mut *self_collections, id)?;
             }
+            dependency_violations
+        };
 
-            self.register_handles(id, is_in_txns(id, &metadata), since_handle, write_handle);
-
-            // If this collection has a dependency, install a read hold on it.
-            self.install_collection_dependency_read_holds_inner(&mut *self_collections, id)?;
+        for violation in dependency_violations {
+            // For an ingestion export, this violation means the remap's read
+            // frontier has caught up to or passed the export's upper. The
+            // export will snapshot again on its next render, and the concern
+            // is that it duplicates updates it already wrote.
+            //
+            // That can't happen when the export's shard is still empty, and we
+            // skip the check in that case. A newly added export stays empty
+            // until its snapshot finishes, because the persist sink commits an
+            // empty batch up to the snapshot's as_of before any snapshot data
+            // arrives.
+            //
+            // Sinks don't get this exemption. A sink's shard only ever receives
+            // empty appends, and an empty shard says nothing about what the
+            // sink has already emitted.
+            if let Some(metadata) = &violation.ingestion_export
+                && shard_has_no_updates(persist_client, violation.id, metadata).await
+            {
+                continue;
+            }
+            let DependencyViolation {
+                id,
+                dependency,
+                data_shard_since,
+                write_frontier,
+                dependency_since,
+                ingestion_export: _,
+            } = violation;
+            mz_ore::soft_panic_or_log!(
+                "dependency ({dependency}) since has advanced past dependent ({id}) upper \n
+                dependent ({id}): since {:?}, upper {:?} \n
+                dependency ({dependency}): since {:?}",
+                data_shard_since,
+                write_frontier,
+                dependency_since
+            );
         }
-
-        drop(self_collections);
 
         self.synchronize_finalized_shards(storage_metadata);
 
@@ -3207,7 +3276,7 @@ async fn finalize_shards_task(
                                 .await;
                             if let Err(e) = downgrade {
                                 warn!("tried to finalize a shard with an advancing epoch: {e:?}");
-                                return Ok(());
+                                return Ok(true);
                             }
                             // Not available now, so finalization is broken.
                             // since_handle.expire().await;
@@ -3228,9 +3297,13 @@ async fn finalize_shards_task(
                             warn!("error during finalization of shard {shard_id}: {e:?}");
                             None
                         }
-                        Ok(()) => {
+                        Ok(true) => {
                             debug!(%shard_id, "finalize success!");
                             Some(shard_id)
+                        }
+                        Ok(false) => {
+                            debug!(%shard_id, "finalize unfinished, retrying later");
+                            None
                         }
                     }
                 }
@@ -3268,6 +3341,47 @@ async fn finalize_shards_task(
 
         debug!("done finalizing shards");
     }
+}
+
+/// A dependency whose since is not below its dependent's upper, found while
+/// registering collections for bootstrap.
+#[derive(Debug)]
+struct DependencyViolation {
+    id: GlobalId,
+    dependency: GlobalId,
+    data_shard_since: Antichain<Timestamp>,
+    write_frontier: Antichain<Timestamp>,
+    dependency_since: Antichain<Timestamp>,
+    /// The dependent's metadata, if it is an ingestion export.
+    ingestion_export: Option<CollectionMetadata>,
+}
+
+/// Reports whether the data shard of collection `id` holds no updates, judged
+/// from batch metadata alone.
+pub async fn shard_has_no_updates(
+    persist_client: &PersistClient,
+    id: GlobalId,
+    metadata: &CollectionMetadata,
+) -> bool {
+    let read_handle = persist_client
+        .open_leased_reader::<SourceData, (), Timestamp, StorageDiff>(
+            metadata.data_shard,
+            Arc::new(metadata.relation_desc.clone()),
+            Arc::new(UnitSchema),
+            Diagnostics {
+                shard_name: id.to_string(),
+                handle_purpose: format!("checking {id} for updates"),
+            },
+            false,
+        )
+        .await
+        .expect("invalid persist usage");
+    let stats = read_handle
+        .snapshot_stats(None)
+        .await
+        .expect("stats without an as_of cannot be behind the since");
+    read_handle.expire().await;
+    stats.num_updates == 0
 }
 
 #[derive(Debug)]
@@ -3441,6 +3555,73 @@ mod tests {
 
         // Make sure it runs until at least here.
         drop(background_task);
+    }
+
+    // The snapshot's reader must outlive the call, or GC can delete parts the
+    // stream has yet to read.
+    #[mz_ore::test(tokio::test)]
+    #[cfg_attr(miri, ignore)] // unsupported operation: integer-to-pointer casts and `ptr::from_exposed_addr`
+    async fn test_snapshot_and_stream_keeps_reader() {
+        let persist_clients = Arc::new(PersistClientCache::new_no_metrics());
+        let location = PersistLocation::new_in_mem();
+        let persist = persist_clients.open(location.clone()).await.unwrap();
+        let metadata = CollectionMetadata {
+            persist_location: location,
+            data_shard: ShardId::new(),
+            relation_desc: RelationDesc::empty(),
+            txns_shard: None,
+        };
+
+        let mut write_handle = persist
+            .open_writer::<SourceData, (), mz_repr::Timestamp, StorageDiff>(
+                metadata.data_shard,
+                Arc::new(metadata.relation_desc.clone()),
+                Arc::new(UnitSchema),
+                Diagnostics::for_tests(),
+            )
+            .await
+            .unwrap();
+        let data = ((SourceData(Ok(Row::default())), ()), Timestamp::MIN, 1i64);
+        let () = write_handle
+            .compare_and_append(
+                &[data],
+                Antichain::from_elem(0.into()),
+                Antichain::from_elem(1.into()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        let readers = || async {
+            let state = persist
+                .inspect_shard::<mz_repr::Timestamp>(&metadata.data_shard)
+                .await
+                .unwrap();
+            let state = serde_json::to_value(state).unwrap();
+            state["leased_readers"].as_object().unwrap().len()
+        };
+
+        let stream = StorageCollectionsImpl::snapshot_and_stream_inner(
+            Arc::clone(&persist_clients),
+            metadata.clone(),
+            GlobalId::User(1),
+            0.into(),
+            None,
+        )
+        .await
+        .unwrap();
+        // A dropped handle's reader would be gone by now.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(readers().await, 1);
+
+        assert_eq!(stream.collect::<Vec<_>>().await.len(), 1);
+        tokio::time::timeout(Duration::from_secs(30), async {
+            while readers().await > 0 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("reader expires with the stream");
     }
 
     async fn snapshot_stats(

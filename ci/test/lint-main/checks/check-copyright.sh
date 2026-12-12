@@ -23,7 +23,7 @@ copyright_files=$(grep -vE \
     -e '(^|/)LICENSE$' \
     -e '(^|/)\.(docker|git|vscode)ignore$' \
     -e '(^|/)\.gitattributes$' \
-    -e '(^|/)\.github/(dependabot\.yml|CODEOWNERS)$' \
+    -e '(^|/)\.github/CODEOWNERS$' \
     -e '(^|/)\.gitmodules$' \
     -e '(^|/)go\.sum$' \
     -e '(^|/)(Cargo|askama|config)\.toml$' \
@@ -43,16 +43,13 @@ copyright_files=$(grep -vE \
     -e '^clippy\.toml$' \
     -e '^\.config/nextest\.toml$' \
     -e '(^|/)yarn\.lock$' \
-    -e '(^|/)requirements.*\.txt$' \
+    -e '(^|/)requirements.*\.(in|txt)$' \
     -e '\.(md|json|asc|png|jpe?g|svg|avif|avro|avsc|pb|ico|html|so|uxf|woff2?)$' \
     -e '^doc/user/.*(\.scss|\.bnf|\.toml|\.yml)$' \
     -e '^ci/builder/(ssh_known_hosts|crosstool-.+\.defconfig)$' \
     -e '^ci/www/public/_redirects$' \
     -e '^ci/test/lint-deps/' \
     -e '^misc/completions/.*' \
-    -e '^misc/mcp-materialize/uv.lock' \
-    -e '^misc/mcp-materialize-agents/uv.lock' \
-    -e '^misc/mcp-materialize-agents/mcp_materialize_agents/system_prompt.md' \
     -e '^misc/python/MANIFEST\.in' \
     -e '^test/chbench/chbench' \
     -e '^src/pgtz/tznames/.*' \

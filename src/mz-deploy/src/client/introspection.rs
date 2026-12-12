@@ -228,7 +228,56 @@ pub(super) async fn get_cluster_config(
             }
         }
 
-        Ok(Some(ClusterConfig::Unmanaged { replicas, grants }))
+        let query_policy = get_cluster_query_policy(client, name).await?;
+        Ok(Some(ClusterConfig::Unmanaged {
+            replicas,
+            grants,
+            query_policy,
+        }))
+    }
+}
+
+/// Read the attached policy, or none on servers without query policies.
+async fn get_cluster_query_policy(
+    client: &Client,
+    name: &str,
+) -> Result<Option<String>, ConnectionError> {
+    let exists = client
+        .query_one(
+            "SELECT EXISTS (
+            SELECT 1 FROM mz_catalog.mz_objects o
+            JOIN mz_catalog.mz_schemas s ON o.schema_id = s.id
+            WHERE s.name = 'mz_internal' AND o.name = 'mz_query_policy_attachments'
+        )",
+            &[],
+        )
+        .await?;
+    if !exists.get::<_, bool>(0) {
+        return Ok(None);
+    }
+
+    let rows = client
+        .query(
+            "SELECT p.name
+         FROM mz_internal.mz_query_policy_attachments a
+         JOIN mz_catalog.mz_clusters c ON c.id = a.object_id
+         LEFT JOIN mz_internal.mz_query_policies p ON p.id = a.policy_id
+         WHERE a.object_type = 'cluster' AND c.name = $1",
+            &[&name],
+        )
+        .await?;
+    match rows.as_slice() {
+        [] => Ok(None),
+        [row] => row.get::<_, Option<String>>(0).map(Some).ok_or_else(|| {
+            ConnectionError::Message(format!(
+                "Cannot resolve query policy for cluster '{}'",
+                name
+            ))
+        }),
+        _ => Err(ConnectionError::Message(format!(
+            "Multiple query policies for cluster '{}'",
+            name
+        ))),
     }
 }
 
@@ -954,6 +1003,42 @@ pub(super) async fn get_database_object_grants(
         .collect())
 }
 
+/// Get the comments of a database object (table, source, secret, connection)
+/// by column name, `None` for the comment on the object itself. Empty if the
+/// object does not exist.
+///
+/// `catalog_table` is the system catalog table name (e.g., `"mz_tables"`, `"mz_secrets"`).
+pub(super) async fn get_database_object_comments(
+    client: &Client,
+    catalog_table: &str,
+    database: &str,
+    schema: &str,
+    name: &str,
+) -> Result<BTreeMap<Option<String>, String>, ConnectionError> {
+    let query = format!(
+        r#"
+        SELECT col.name AS column_name, c.comment
+        FROM mz_catalog.{catalog_table} t
+        JOIN mz_catalog.mz_schemas s ON t.schema_id = s.id
+        JOIN mz_catalog.mz_databases d ON s.database_id = d.id
+        -- Roles, clusters, databases and schemas draw IDs from their own
+        -- allocators, so their comments can carry an item's ID.
+        JOIN mz_internal.mz_comments c ON c.id = t.id
+            AND c.object_type IN ('table', 'source', 'secret', 'connection')
+        -- object_sub_id is the column position of a column comment, NULL otherwise.
+        LEFT JOIN mz_catalog.mz_columns col ON col.id = c.id AND col.position = c.object_sub_id
+        WHERE d.name = $1 AND s.name = $2 AND t.name = $3
+        "#
+    );
+
+    let rows = client.query(&query, &[&database, &schema, &name]).await?;
+
+    Ok(rows
+        .iter()
+        .map(|row| (row.get("column_name"), row.get("comment")))
+        .collect())
+}
+
 /// Get default privilege grants for a named infrastructure object (cluster, network policy).
 ///
 /// Queries `mz_default_privileges` to find grants that would be auto-applied
@@ -1336,6 +1421,17 @@ impl IntrospectionClient<'_> {
         name: &str,
     ) -> Result<Vec<ObjectGrant>, ConnectionError> {
         get_database_object_grants(self.client, catalog_table, database, schema, name).await
+    }
+
+    /// Get the comments of a database object.
+    pub async fn get_database_object_comments(
+        &self,
+        catalog_table: &str,
+        database: &str,
+        schema: &str,
+        name: &str,
+    ) -> Result<BTreeMap<Option<String>, String>, ConnectionError> {
+        get_database_object_comments(self.client, catalog_table, database, schema, name).await
     }
 
     /// Get the `CREATE CONNECTION` SQL for an existing connection.

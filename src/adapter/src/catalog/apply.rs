@@ -25,14 +25,14 @@ use mz_catalog::builtin::{
     BUILTIN_LOG_LOOKUP, BUILTIN_LOOKUP, Builtin, BuiltinLog, BuiltinTable, BuiltinView,
 };
 use mz_catalog::durable::objects::{
-    ClusterKey, DatabaseKey, DurableType, ItemKey, NetworkPolicyKey, RoleAuthKey, RoleKey,
-    SchemaKey,
+    ClusterKey, DatabaseKey, DurableType, ItemKey, NetworkPolicyKey, QueryPolicyKey, RoleAuthKey,
+    RoleKey, SchemaKey,
 };
 use mz_catalog::durable::{CatalogError, SystemObjectMapping};
 use mz_catalog::memory::error::{Error, ErrorKind};
 use mz_catalog::memory::objects::{
     CatalogEntry, CatalogItem, Cluster, ClusterReplica, Database, Func, Index, Log, NetworkPolicy,
-    Role, RoleAuth, Schema, Source, StateDiff, StateUpdate, StateUpdateKind, Table,
+    QueryPolicy, Role, RoleAuth, Schema, Source, StateDiff, StateUpdate, StateUpdateKind, Table,
     TableDataSource, Type, UpdateFrom,
 };
 use mz_compute_types::config::ComputeReplicaConfig;
@@ -89,6 +89,7 @@ struct InProgressRetractions {
     schemas: BTreeMap<SchemaKey, Schema>,
     clusters: BTreeMap<ClusterKey, Cluster>,
     network_policies: BTreeMap<NetworkPolicyKey, NetworkPolicy>,
+    query_policies: BTreeMap<QueryPolicyKey, QueryPolicy>,
     items: BTreeMap<ItemKey, CatalogEntry>,
     introspection_source_indexes: BTreeMap<CatalogItemId, CatalogEntry>,
     system_object_mappings: BTreeMap<CatalogItemId, CatalogEntry>,
@@ -346,6 +347,24 @@ impl CatalogState {
             }
             StateUpdateKind::NetworkPolicy(network_policy) => {
                 self.apply_network_policy_update(network_policy, diff, retractions);
+            }
+            StateUpdateKind::ClusterReplicaSize(size) => {
+                self.apply_cluster_replica_size_update(size, diff);
+            }
+            StateUpdateKind::QueryPolicy(policy) => {
+                apply_inverted_lookup(
+                    &mut self.query_policies_by_name,
+                    &policy.name,
+                    policy.id,
+                    diff,
+                );
+                apply_with_update(
+                    &mut self.query_policies_by_id,
+                    policy,
+                    |policy| policy.id,
+                    diff,
+                    &mut retractions.query_policies,
+                );
             }
             StateUpdateKind::IntrospectionSourceIndex(introspection_source_index) => {
                 self.apply_introspection_source_index_update(
@@ -640,6 +659,23 @@ impl CatalogState {
             diff,
             &mut retractions.network_policies,
         );
+    }
+
+    #[instrument(level = "debug")]
+    fn apply_cluster_replica_size_update(
+        &mut self,
+        size: mz_catalog::durable::ClusterReplicaSize,
+        diff: StateDiff,
+    ) {
+        let sizes = &mut self.cluster_replica_sizes.0;
+        match diff {
+            StateDiff::Addition => {
+                sizes.insert(size.name, size.allocation);
+            }
+            StateDiff::Retraction => {
+                sizes.remove(&size.name);
+            }
+        }
     }
 
     #[instrument(level = "debug")]
@@ -1464,23 +1500,17 @@ impl CatalogState {
             // by mz_internal.mz_catalog_raw, so cluster rows do not produce
             // builtin table updates here.
             StateUpdateKind::Cluster(_) => Vec::new(),
-            StateUpdateKind::IntrospectionSourceIndex(introspection_source_index) => {
-                self.pack_item_update(introspection_source_index.item_id, diff)
-            }
             // mz_cluster_replicas is a MaterializedView backed by
             // mz_internal.mz_catalog_raw.
             StateUpdateKind::ClusterReplica(_) => Vec::new(),
-            StateUpdateKind::SystemObjectMapping(system_object_mapping) => {
-                // Runtime-alterable system objects have real entries in the
-                // items collection and so get handled through the normal
-                // `StateUpdateKind::Item`.`
-                if !system_object_mapping.unique_identifier.runtime_alterable() {
-                    self.pack_item_update(system_object_mapping.unique_identifier.catalog_id, diff)
-                } else {
-                    vec![]
-                }
+            StateUpdateKind::ClusterReplicaSize(size) => {
+                Self::pack_replica_size_update(&size.name, &size.allocation, diff)
             }
-            StateUpdateKind::Item(item) => self.pack_item_update(item.id, diff),
+            // The item relations are derived from the catalog, so items do
+            // not produce builtin table updates here.
+            StateUpdateKind::IntrospectionSourceIndex(_)
+            | StateUpdateKind::SystemObjectMapping(_)
+            | StateUpdateKind::Item(_) => Vec::new(),
             StateUpdateKind::Comment(_) => Vec::new(),
             StateUpdateKind::SourceReferences(_) => Vec::new(),
             // mz_audit_events is a MaterializedView backed by
@@ -1490,6 +1520,7 @@ impl CatalogState {
             StateUpdateKind::Database(_)
             | StateUpdateKind::Schema(_)
             | StateUpdateKind::NetworkPolicy(_)
+            | StateUpdateKind::QueryPolicy(_)
             | StateUpdateKind::StorageCollectionMetadata(_)
             | StateUpdateKind::UnfinalizedShard(_) => Vec::new(),
         }
@@ -1706,8 +1737,7 @@ impl CatalogState {
         builtin_views: Vec<(&'static BuiltinView, CatalogItemId, GlobalId)>,
         retractions: &mut InProgressRetractions,
         local_expression_cache: &mut LocalExpressionCache,
-    ) -> Vec<BuiltinTableUpdate<&'static BuiltinTable>> {
-        let mut builtin_table_updates = Vec::with_capacity(builtin_views.len());
+    ) {
         let (updates, additions): (Vec<_>, Vec<_>) =
             builtin_views
                 .into_iter()
@@ -1723,9 +1753,7 @@ impl CatalogState {
             // was parsed, planned, and optimized using the compiled in definition, not the
             // definition from a previous version. So we can just stick the old entry back into the
             // catalog.
-            let item_id = entry.id();
             state.insert_entry(entry);
-            builtin_table_updates.extend(state.pack_item_update(item_id, Diff::ONE));
         }
 
         let mut handles = Vec::new();
@@ -1744,7 +1772,6 @@ impl CatalogState {
             .into_iter()
             .map(|(view, item_id, gid)| (item_id, (view, gid)))
             .collect();
-        let item_ids: Vec<_> = views.keys().copied().collect();
 
         let mut ready: VecDeque<CatalogItemId> = views.keys().cloned().collect();
         while !handles.is_empty() || !ready.is_empty() || !awaiting_all.is_empty() {
@@ -1926,15 +1953,6 @@ impl CatalogState {
         );
         assert!(awaiting_all.is_empty());
         assert!(views.is_empty());
-
-        // Generate a builtin table update for all the new views.
-        builtin_table_updates.extend(
-            item_ids
-                .into_iter()
-                .flat_map(|id| state.pack_item_update(id, Diff::ONE)),
-        );
-
-        builtin_table_updates
     }
 
     /// Associates a name, `CatalogItemId`, and entry.
@@ -2146,6 +2164,7 @@ impl CatalogState {
             ),
             conn_id: None,
             resolved_ids: [(log_item_id, log_global_id)].into_iter().collect(),
+            function_body_ids: ResolvedIds::empty(),
             cluster_id,
             is_retained_metrics_object: false,
             custom_logical_compaction_window: None,
@@ -2225,7 +2244,9 @@ fn sort_updates(updates: Vec<StateUpdate>) -> Vec<StateUpdate> {
             | StateUpdateKind::DefaultPrivilege(_)
             | StateUpdateKind::SystemPrivilege(_)
             | StateUpdateKind::SystemConfiguration(_)
-            | StateUpdateKind::NetworkPolicy(_) => push_update(
+            | StateUpdateKind::QueryPolicy(_)
+            | StateUpdateKind::NetworkPolicy(_)
+            | StateUpdateKind::ClusterReplicaSize(_) => push_update(
                 update,
                 diff,
                 &mut pre_cluster_retractions,
@@ -2483,6 +2504,8 @@ impl ApplyState {
             | ReplicaSystemConfiguration(_)
             | Cluster(_)
             | NetworkPolicy(_)
+            | ClusterReplicaSize(_)
+            | QueryPolicy(_)
             | ClusterReplica(_)
             | SourceReferences(_)
             | Comment(_)
@@ -2510,7 +2533,7 @@ impl ApplyState {
             Self::BuiltinViewAdditions(builtin_view_additions) => {
                 let restore = Arc::clone(&state.system_configuration);
                 Arc::make_mut(&mut state.system_configuration).enable_for_item_parsing();
-                let builtin_table_updates = CatalogState::parse_builtin_views(
+                CatalogState::parse_builtin_views(
                     state,
                     builtin_view_additions,
                     retractions,
@@ -2518,7 +2541,7 @@ impl ApplyState {
                 )
                 .await;
                 state.system_configuration = restore;
-                (builtin_table_updates, Vec::new())
+                (Vec::new(), Vec::new())
             }
             Self::Items(updates) => state.with_enable_for_item_parsing(|state| {
                 state

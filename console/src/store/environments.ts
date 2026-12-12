@@ -12,14 +12,15 @@ import { useSuspenseQuery } from "@tanstack/react-query";
 import { add, Duration, formatDuration, sub } from "date-fns";
 import deepEqual from "fast-deep-equal";
 import { atom, useAtom, useAtomValue, useSetAtom } from "jotai";
-import { atomFamily, loadable } from "jotai/utils";
+import { unwrap } from "jotai/utils";
+import { atomFamily } from "jotai-family";
 import { sql } from "kysely";
 import { PostgresError } from "pg-error-enum";
 import React from "react";
 import { gte as semverGte, parse as semverParse, SemVer } from "semver";
 
 import { buildGlobalQueryKey } from "~/api/buildQueryKeySchema";
-import { getRegion, RegionInfo } from "~/api/cloudRegionApi";
+import { getRegion, RegionInfo } from "~/api/cloudGlobalApi";
 import {
   CATALOG_SERVER_CLUSTER,
   executeSql,
@@ -30,7 +31,7 @@ import NetworkPolicyError from "~/api/materialize/NetworkPolicyError";
 import { OpenApiFetchError } from "~/api/OpenApiFetchError";
 import { AppConfig } from "~/config/AppConfig";
 import { appConfigAtom } from "~/config/store";
-import { getStore } from "~/jotai";
+import { getStore, loadable } from "~/jotai";
 import {
   getRegionId,
   preferredCloudRegion,
@@ -129,6 +130,8 @@ export interface CreatingEnvironment {
 
 /** Represents an environment that is known to exist. */
 export interface EnabledEnvironment extends RegionInfo {
+  sqlAddress: string;
+  httpAddress: string;
   state: "enabled";
   status: EnvironmentStatus;
   errors: EnvironmentError[];
@@ -155,9 +158,11 @@ export const maybeEnvironmentForRegion = atomFamily(
 export const fetchEnvironmentsWithHealth = async ({
   cloudRegions,
   appConfig,
+  canAccessDatabase,
 }: {
   cloudRegions: Map<string, CloudRegion>;
   appConfig: AppConfig;
+  canAccessDatabase: boolean;
 }) => {
   const result = new Map<string, Environment>();
 
@@ -196,6 +201,12 @@ export const fetchEnvironmentsWithHealth = async ({
 
   for (const region of cloudRegions.values()) {
     const regionId = getRegionId(region);
+    // Users without database access, such as Billing Admins, can't use a
+    // region, and the region API rejects them.
+    if (!canAccessDatabase) {
+      result.set(regionId, { state: "disabled", errors: [] });
+      continue;
+    }
     await Sentry.startSpan(
       {
         name: "fetch-environment-health",
@@ -204,7 +215,10 @@ export const fetchEnvironmentsWithHealth = async ({
       },
       async () => {
         try {
-          const { data: regionResult } = await getRegion(region.regionApiUrl);
+          const { data: regionResult } = await getRegion(
+            region.provider,
+            region.region,
+          );
           const regionInfo =
             "regionInfo" in regionResult && regionResult.regionInfo;
           const regionState =
@@ -228,13 +242,25 @@ export const fetchEnvironmentsWithHealth = async ({
             result.set(regionId, envResult);
           }
           if (regionInfo) {
-            const envResult: EnabledEnvironment = {
-              ...regionInfo,
-              state: "enabled",
-              status: { health: "pending", errors: [] },
-              errors: [],
-            };
-            result.set(regionId, envResult);
+            const { sqlAddress, httpAddress } = regionInfo;
+            if (sqlAddress && httpAddress) {
+              const envResult: EnabledEnvironment = {
+                ...regionInfo,
+                sqlAddress,
+                httpAddress,
+                state: "enabled",
+                status: { health: "pending", errors: [] },
+                errors: [],
+              };
+              result.set(regionId, envResult);
+            } else {
+              // The global API omits addresses for BYOC environments, and the
+              // console can't connect without them.
+              result.set(regionId, {
+                state: "unknown",
+                errors: [{ message: "Region has no connection details" }],
+              });
+            }
           }
         } catch (error) {
           if (isApiError(error) && error.status === 404) {
@@ -355,7 +381,11 @@ const allEnvironmentsHealthy = (environments?: EnvironmentsWithHealth) => {
 /**
  * Polls for region information and environment health.
  */
-export const usePollEnvironmentHealth = (options: { intervalMs: number }) => {
+export const usePollEnvironmentHealth = (options: {
+  intervalMs: number;
+  canAccessDatabase: boolean;
+}) => {
+  const { canAccessDatabase } = options;
   const mergeEnvironments = useSetAtom(mergeEnvironmentsWithHealth);
   const cloudRegions = useAtomValue(cloudRegionsSelector);
   const appConfig = useAtomValue(appConfigAtom);
@@ -367,14 +397,19 @@ export const usePollEnvironmentHealth = (options: { intervalMs: number }) => {
   // reference.
   // eslint-disable-next-line @tanstack/query/exhaustive-deps
   useSuspenseQuery({
-    queryKey: [...environmentQueryKeys.environmentHealth(cloudRegions)],
+    queryKey: [
+      ...environmentQueryKeys.environmentHealth(cloudRegions),
+      canAccessDatabase,
+    ],
     // Back off to the slower interval once healthy; a steady environment is
     // already proven reachable, so frequent health checks just burn connection
     // slots. Poll fast until then so bootstrap transitions surface promptly.
     refetchInterval: (query) =>
-      allEnvironmentsHealthy(query.state.data)
-        ? options.intervalMs
-        : BOOTSTRAP_POLL_INTERVAL_MS,
+      !canAccessDatabase
+        ? false
+        : allEnvironmentsHealthy(query.state.data)
+          ? options.intervalMs
+          : BOOTSTRAP_POLL_INTERVAL_MS,
     queryFn: async () => {
       return Sentry.startSpan(
         {
@@ -386,6 +421,7 @@ export const usePollEnvironmentHealth = (options: { intervalMs: number }) => {
           const result = await fetchEnvironmentsWithHealth({
             cloudRegions,
             appConfig,
+            canAccessDatabase,
           });
           mergeEnvironments(result);
           return result;
@@ -639,12 +675,17 @@ const _currentRegionIdAtom = atom<string | null>(null);
  */
 export const currentRegionIdSyncAtom = atom((get) => get(_currentRegionIdAtom));
 
+const resolvedDefaultRegion = unwrap(defaultRegionSelector);
+
 /** The ID of the currently selected region. */
 export const currentRegionIdAtom = atom(
-  async (get) => {
+  (get) => {
     const region = get(_currentRegionIdAtom);
     if (region) return region;
-    return get(defaultRegionSelector);
+    // NOTE: Only a promise while the default region loads. A settled promise
+    // still suspends a component that reads it for the first time, and
+    // `loadable` reports it as loading.
+    return get(resolvedDefaultRegion) ?? get(defaultRegionSelector);
   },
   (_get, set, newRegionId: string) => {
     set(_currentRegionIdAtom, newRegionId);
@@ -657,11 +698,15 @@ export const currentRegionIdAtom = atom(
 export const currentRegionIdAtomLoadable = loadable(currentRegionIdAtom);
 
 /** The state for the currently selected environment. */
-export const currentEnvironmentState = atom(async (get) => {
-  const currentRegionId = await get(currentRegionIdAtom);
+export const currentEnvironmentState = atom((get) => {
+  // Not async, so that components read it without suspending once the region
+  // is known.
   const envs = get(environmentsWithHealth);
-  if (!envs || !currentRegionId) return undefined;
-  return envs.get(currentRegionId);
+  const findEnvironment = (regionId: string) => envs?.get(regionId);
+  const currentRegionId = get(currentRegionIdAtom);
+  return typeof currentRegionId === "string"
+    ? findEnvironment(currentRegionId)
+    : currentRegionId.then(findEnvironment);
 });
 
 /** The current environment's http address */
@@ -686,23 +731,23 @@ export const useRegionSlug = () => {
 };
 
 /**
- * Gate code on the current version being greater than or equal to a specified version.
- * The tri-state return-value is true if the current environment version
+ * Whether `environment`'s version is greater than or equal to `version`.
+ * The tri-state return-value is true if the environment version
  * is greater than or equal to the supplied version,
- * false if it is less than the supplied version, and undefined
- * if it can't be found (because there is no current environment or because the current
+ * false if it is less than the supplied version, and null
+ * if it can't be found (because there is no environment or because the
  * environment is unhealthy).
  *
  * It is recommended to call this function with pre-release semver strings. For example,
- * `useEnvironmentGate("0.55.0-dev")` will return true on v0.55.x and their pre-release builds,
- * but false on v0.54.x
+ * `environmentMeetsVersion(environment, "0.55.0-dev")` will return true on v0.55.x and their
+ * pre-release builds, but false on v0.54.x
  */
-export const useEnvironmentGate = (
+export const environmentMeetsVersion = (
+  environment: Environment | undefined,
   version: string | SemVer,
 ): boolean | null => {
   const suppliedVersion = semverParse(version);
   assert(suppliedVersion);
-  const [environment] = useAtom(currentEnvironmentState);
   if (
     environment &&
     environment.state === "enabled" &&
@@ -712,6 +757,37 @@ export const useEnvironmentGate = (
     return semverGte(actualVersion.crateVersion, suppliedVersion);
   }
   return null;
+};
+
+/**
+ * Gate code on the current environment's version, see `environmentMeetsVersion`.
+ *
+ * It answers for the environment of the latest render. Code that runs inside a
+ * store subscription, before React re-renders, must call
+ * `environmentMeetsVersion` with the environment it reads from the store.
+ */
+export const useEnvironmentGate = (
+  version: string | SemVer,
+): boolean | null => {
+  const [environment] = useAtom(currentEnvironmentState);
+  return environmentMeetsVersion(environment, version);
+};
+
+/**
+ * Whether the Console runs against the Materialize Emulator. A self-managed
+ * install through the operator's Helm chart reports the chart's version in
+ * `mz_version()`, and the emulator reports none. False until the environment
+ * is healthy.
+ */
+export const useIsEmulator = () => {
+  const appConfig = useAtomValue(appConfigAtom);
+  const [environment] = useAtom(currentEnvironmentState);
+  return (
+    appConfig.mode === "self-managed" &&
+    environment?.state === "enabled" &&
+    environment.status.health === "healthy" &&
+    environment.status.version.helmChartVersion === undefined
+  );
 };
 
 /** The number of enabled environments. */

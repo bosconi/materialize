@@ -19,7 +19,6 @@ use std::fmt;
 
 use aws_lc_rs::hmac as aws_hmac;
 use chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, Utc};
-use fallible_iterator::FallibleIterator;
 use hmac::{Hmac, KeyInit, Mac};
 use itertools::Itertools;
 use md5::Md5;
@@ -38,6 +37,7 @@ use mz_repr::{
     OutputDatumType, Row, RowArena, SqlColumnType, SqlScalarType, Variadic,
 };
 use serde::{Deserialize, Serialize};
+use url::Url;
 
 use crate::func::{
     CaseLiteral, array_create_scalar, build_regex, check_build_fits_budget,
@@ -306,16 +306,15 @@ fn array_fill<'a>(
         return Err(EvalError::ArrayFillWrongArraySubscripts);
     }
 
-    let fill_count: usize = dimensions
-        .iter()
-        .cloned()
-        .map(Some)
-        .reduce(|a, b| match (a, b) {
-            (Some(a), Some(b)) => a.checked_mul(b),
-            _ => None,
-        })
-        .flatten()
-        .ok_or(EvalError::MaxArraySizeExceeded(MAX_SIZE))?;
+    // An empty dimension array describes an empty array, not a single element.
+    let fill_count: usize = if dimensions.is_empty() {
+        0
+    } else {
+        dimensions
+            .iter()
+            .try_fold(1usize, |a, b| a.checked_mul(*b))
+            .ok_or(EvalError::MaxArraySizeExceeded(MAX_SIZE))?
+    };
 
     if matches!(
         mz_repr::datum_size(&fill).checked_mul(fill_count),
@@ -337,11 +336,11 @@ fn array_fill<'a>(
         return Err(EvalError::TempStorageBudgetExceeded);
     }
 
+    // Per PostgreSQL, an array without elements is zero-dimensional, whatever the requested
+    // dimensions and lower bounds. A one-dimensional array of length zero compares unequal to
+    // `'{}'` and nests into `{{},{}}` under `ARRAY[...]`.
     let array_dimensions = if fill_count == 0 {
-        vec![ArrayDimension {
-            lower_bound: 1,
-            length: 0,
-        }]
+        vec![]
     } else {
         dimensions
             .into_iter()
@@ -768,11 +767,16 @@ impl LazyVariadicFunc for Greatest {
         temp_storage: &'a RowArena,
         exprs: &'a [impl Eval],
     ) -> Result<Datum<'a>, EvalError> {
-        let datums = fallible_iterator::convert(exprs.iter().map(|e| e.eval(datums, temp_storage)));
-        Ok(datums
-            .filter(|d| Ok(!d.is_null()))
-            .max()?
-            .unwrap_or(Datum::Null))
+        let mut greatest = None;
+        for e in exprs {
+            let d = e.eval(datums, temp_storage)?;
+            // NOTE: The later argument wins a tie. Datums that compare equal can
+            // still differ, e.g. float8 `-0` and `0`.
+            if !d.is_null() && greatest.is_none_or(|g| d >= g) {
+                greatest = Some(d);
+            }
+        }
+        Ok(greatest.unwrap_or(Datum::Null))
     }
 
     fn output_type(&self, input_types: &[SqlColumnType]) -> SqlColumnType {
@@ -912,11 +916,15 @@ impl LazyVariadicFunc for Least {
         temp_storage: &'a RowArena,
         exprs: &'a [impl Eval],
     ) -> Result<Datum<'a>, EvalError> {
-        let datums = fallible_iterator::convert(exprs.iter().map(|e| e.eval(datums, temp_storage)));
-        Ok(datums
-            .filter(|d| Ok(!d.is_null()))
-            .min()?
-            .unwrap_or(Datum::Null))
+        let mut least = None;
+        for e in exprs {
+            let d = e.eval(datums, temp_storage)?;
+            // NOTE: The later argument wins a tie, see `Greatest::eval`.
+            if !d.is_null() && least.is_none_or(|l| d <= l) {
+                least = Some(d);
+            }
+        }
+        Ok(least.unwrap_or(Datum::Null))
     }
 
     fn output_type(&self, input_types: &[SqlColumnType]) -> SqlColumnType {
@@ -1613,6 +1621,35 @@ fn concat_ws(
     Ok(buf)
 }
 
+/// Returns the URL that accepts events for the webhook source `database.schema.name`, or
+/// `None` if `host` does not form a URL.
+///
+/// Each name becomes one percent-encoded path segment.
+pub fn webhook_source_url(host: &str, database: &str, schema: &str, name: &str) -> Option<Url> {
+    let mut url = Url::parse(&format!("https://{host}/api/webhook")).ok()?;
+    url.path_segments_mut()
+        .ok()?
+        .push(database)
+        .push(schema)
+        .push(name);
+    Some(url)
+}
+
+#[sqlfunc]
+fn mz_webhook_url(
+    host: &str,
+    database: &str,
+    schema: &str,
+    name: &str,
+) -> Result<String, EvalError> {
+    match webhook_source_url(host, database, schema, name) {
+        Some(url) => Ok(url.into()),
+        None => Err(EvalError::InvalidParameterValue(
+            format!("invalid webhook host: {host}").into(),
+        )),
+    }
+}
+
 #[sqlfunc]
 fn translate(
     string: &str,
@@ -1679,7 +1716,7 @@ fn list_slice_linear<'a>(
 
         // Length index only moves to leq positions
         let length_inner = (end - start) as usize + 1;
-        total_length = std::cmp::min(length_inner, total_length - start_inner);
+        total_length = std::cmp::min(length_inner, total_length.saturating_sub(start_inner));
     }
 
     let iter = list.iter().skip(start_idx).take(total_length);
@@ -1882,6 +1919,7 @@ derive_variadic! {
     MakeAclItem(MakeAclItem),
     MakeMzAclItem(MakeMzAclItem),
     Translate(Translate),
+    MzWebhookUrl(MzWebhookUrl),
     ArrayPosition(ArrayPosition),
     ArrayFill(ArrayFill),
     StringToArray(StringToArray),

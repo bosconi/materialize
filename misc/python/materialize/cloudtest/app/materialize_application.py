@@ -13,6 +13,7 @@ import subprocess
 import time
 from datetime import UTC, datetime, timedelta
 
+import pytest
 from pg8000.exceptions import InterfaceError
 
 from materialize.cloudtest.app.cloudtest_application_base import (
@@ -41,6 +42,9 @@ from materialize.cloudtest.k8s.vpc_endpoints_cluster_role import VpcEndpointsClu
 from materialize.cloudtest.util.wait import wait
 
 LOGGER = logging.getLogger(__name__)
+
+# renovate: datasource=github-releases depName=kubernetes-sigs/metrics-server extractVersion=^v(?<version>\d+\.\d+\.\d+)$
+METRICS_SERVER_VERSION = "0.9.1"
 
 
 class MaterializeApplication(CloudtestApplicationBase):
@@ -115,11 +119,17 @@ class MaterializeApplication(CloudtestApplicationBase):
         )
 
     def start_metrics_server(self) -> None:
-        self.kubectl(
-            "apply",
-            "-f",
-            "https://github.com/kubernetes-sigs/metrics-server/releases/download/metrics-server-helm-chart-3.8.2/components.yaml",
-        )
+        try:
+            self.kubectl(
+                "apply",
+                "-f",
+                f"https://github.com/kubernetes-sigs/metrics-server/releases/download/v{METRICS_SERVER_VERSION}/components.yaml",
+            )
+        except subprocess.CalledProcessError:
+            pytest.exit(
+                "Downloading the metrics-server manifest from GitHub failed",
+                returncode=128,
+            )
         self.kubectl(
             "patch",
             "deployment",

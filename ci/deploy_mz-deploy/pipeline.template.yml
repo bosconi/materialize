@@ -10,7 +10,7 @@
 # Triggered asynchronously by the `deploy` pipeline on release tags.
 
 # Deploys are fast, do them quickly
-priority: 30
+priority: 80
 
 steps:
   - id: deploy-mz-deploy-linux-x86_64
@@ -44,7 +44,9 @@ steps:
     command: bin/pyactivate -m ci.deploy_mz-deploy.macos
     timeout_in_minutes: 60
     agents:
-      queue: mac-aarch64
+      queue: mac-aarch64-release
+    env:
+      MZ_BINARIES_UPLOAD_ROLE_ARN: arn:aws:iam::834237029485:role/buildkite-macos-deploy
     retry:
       automatic:
         - exit_status: "*"

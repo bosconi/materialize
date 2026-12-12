@@ -11,79 +11,27 @@
 //! arrangement's types, and the `UpsertValue` to `Row` encoding it stores.
 
 use differential_dataflow::hashable::Hashable;
-use differential_dataflow::logging::Logger;
 use differential_dataflow::trace::chunk::ChunkBatch;
-use differential_dataflow::trace::{Batcher, Description};
 use differential_dataflow::{AsCollection, VecCollection};
 use mz_repr::{Datum, Diff, Row};
 // Only the fuzzing-gated `datum_seq_to_upsert_value` takes a `DatumSeq`.
 #[cfg(feature = "fuzzing")]
 use mz_row_spine::DatumSeq;
 use mz_storage_types::errors::{DataflowError, UpsertError};
+use mz_timely_util::builder_async::ButtonHandle;
+use mz_timely_util::columnar::Column;
 use mz_timely_util::columnar::builder::ColumnBuilder;
 use mz_timely_util::columnar::chunk::{ColumnChunk, StorageSpill};
-use mz_timely_util::columnar::{Col2ValPagedBatcher, Column};
-use timely::container::PushInto;
 use timely::dataflow::Stream;
 use timely::dataflow::channels::pact::Pipeline;
 use timely::dataflow::operators::Exchange as _;
 use timely::dataflow::operators::generic::Operator;
-use timely::order::{PartialOrder, TotalOrder};
-use timely::progress::frontier::AntichainRef;
+use timely::order::TotalOrder;
+use timely::progress::Timestamp;
 use timely::progress::timestamp::Refines;
-use timely::progress::{Antichain, Timestamp};
 
 use crate::statistics::SourceStatistics;
 use crate::upsert::{UpsertKey, UpsertValue};
-
-/// The paged flavor's persist-feedback batcher, wrapping
-/// [`Col2ValPagedBatcher`] only to capture the storage upsert-stash pager at
-/// construction.
-///
-/// `arrange_core` builds its batcher via [`Batcher::new`], which has no pager
-/// hook, so a plain `Col2ValPagedBatcher` falls back to the process-global
-/// (compute) pager, meaning the feedback arrangement's spill would be gated
-/// by compute's `enable_column_paged_batcher_spill` rather than storage's
-/// `enable_upsert_paged_spill`. Injecting `upsert_stash_pager::pager()` in
-/// `new` puts the feedback arrangement under the same flag as the source
-/// stash. Every other method delegates to the inner batcher unchanged.
-pub(super) struct UpsertFeedbackBatcher<T: columnar::Columnar>(
-    Col2ValPagedBatcher<UpsertKey, Row, T, Diff>,
-);
-
-impl<T> Batcher for UpsertFeedbackBatcher<T>
-where
-    T: Timestamp + columnar::Columnar + Default + PartialOrder,
-    for<'a> columnar::Ref<'a, T>: Copy + Ord,
-{
-    type Output = Column<((UpsertKey, Row), T, Diff)>;
-    type Time = T;
-
-    fn new(logger: Option<Logger>, operator_id: usize) -> Self {
-        let mut batcher =
-            <Col2ValPagedBatcher<UpsertKey, Row, T, Diff> as Batcher>::new(logger, operator_id);
-        batcher.set_pager(crate::upsert::upsert_stash_pager::pager());
-        Self(batcher)
-    }
-
-    fn seal(&mut self, upper: Antichain<T>) -> (Vec<Self::Output>, Description<T>) {
-        self.0.seal(upper)
-    }
-
-    fn frontier(&mut self) -> AntichainRef<'_, T> {
-        self.0.frontier()
-    }
-}
-
-impl<T> PushInto<Column<((UpsertKey, Row), T, Diff)>> for UpsertFeedbackBatcher<T>
-where
-    T: Timestamp + columnar::Columnar + Default + PartialOrder,
-    for<'a> columnar::Ref<'a, T>: Copy + Ord,
-{
-    fn push_into(&mut self, chunk: Column<((UpsertKey, Row), T, Diff)>) {
-        self.0.push_into(chunk)
-    }
-}
 
 /// One persist-feedback update: a key, its current value row, the time, and
 /// an additive count.
@@ -121,7 +69,7 @@ pub fn upsert_value_to_row(value: &UpsertValue) -> Row {
     match value {
         Ok(ok) => {
             packer.push(Datum::UInt8(0));
-            packer.extend(ok.iter());
+            packer.extend_by_row(ok);
         }
         Err(err) => {
             packer.push(Datum::UInt8(1));
@@ -143,7 +91,7 @@ pub(super) fn upsert_value_byte_len(value: &UpsertValue) -> usize {
 }
 
 /// Decode an [`UpsertValue`] produced by [`upsert_value_to_row`] back from the
-/// `DatumSeq` view returned by a `ValRowSpine` cursor.
+/// `DatumSeq` view of a stored value.
 ///
 /// Exists only for the storage fuzz crate, so it is gated behind the `fuzzing`
 /// feature. Not a stable public API.
@@ -181,7 +129,7 @@ pub(super) fn decode_upsert_value<'a>(mut iter: impl Iterator<Item = Datum<'a>>)
 
 /// Key the persist feedback by [`UpsertKey`], record source statistics, and
 /// encode `(UpsertKey, UpsertValue)` as `(UpsertKey, Row)` `Column` chunks,
-/// the input both flavors' feedback arrangements consume. Built with
+/// the input the feedback arrangement consumes. Built with
 /// `Pipeline` downstream of an `UpsertKey::hashed` exchange, so the
 /// arrangement keeps that locality.
 pub(super) fn encode_feedback<'scope, T>(
@@ -189,6 +137,7 @@ pub(super) fn encode_feedback<'scope, T>(
     persist_err: VecCollection<'scope, T, DataflowError, Diff>,
     key_indices: Vec<usize>,
     source_statistics: SourceStatistics,
+    stats_shutdown: ButtonHandle,
 ) -> Stream<'scope, T, Column<((UpsertKey, Row), T, Diff)>>
 where
     T: Timestamp + TotalOrder + Sync,
@@ -205,6 +154,14 @@ where
         .exchange(move |((key, _), _, _)| UpsertKey::hashed(key))
         .as_collection()
         .inspect(move |((_, row), _, diff)| {
+            // A restarting ingestion presses the button and resets the
+            // `source_statistics` it shares with its next incarnation in the
+            // same worker step, while this incarnation's feedback is still in
+            // flight to here. Counting that feedback adds it on top of the
+            // next incarnation's rehydration, overstating `records_indexed`.
+            if stats_shutdown.local_pressed() {
+                return;
+            }
             source_statistics.update_records_indexed_by(diff.into_inner());
             source_statistics.update_bytes_indexed_by(
                 row.as_ref().map_or(0, |r| r.byte_len().try_into().unwrap()) * diff.into_inner(),

@@ -34,6 +34,7 @@ use jsonwebtoken::{DecodingKey, EncodingKey};
 use mz_adapter::session::SessionConfig;
 use mz_auth::password::Password;
 use mz_auth::{Authenticated, AuthenticatorKind};
+use mz_compute_types::plan::pinned::PinnedDataflow;
 use mz_environmentd::test_util::{self, Ca, KAFKA_ADDRS, PostgresErrorExt, make_pg_tls};
 use mz_environmentd::{WebSocketAuth, WebSocketResponse};
 use mz_frontegg_auth::{
@@ -2262,8 +2263,16 @@ async fn test_max_connections_limits() {
     let metrics_registry = MetricsRegistry::new();
 
     let tenant_id = Uuid::new_v4();
-    let regular_user = UserConfig::generate(tenant_id.clone(), "user@_.com", Vec::new());
-    let admin_user = UserConfig::generate(tenant_id.clone(), "admin@_.com", vec!["mzadmin".into()]);
+    let regular_user = UserConfig::generate(
+        tenant_id.clone(),
+        "user@_.com",
+        vec!["MaterializePlatform".into()],
+    );
+    let admin_user = UserConfig::generate(
+        tenant_id.clone(),
+        "admin@_.com",
+        vec!["MaterializePlatformAdmin".into()],
+    );
     let users = BTreeMap::from([
         (regular_user.email.clone(), regular_user.clone()),
         (admin_user.email.clone(), admin_user.clone()),
@@ -2296,7 +2305,6 @@ async fn test_max_connections_limits() {
             decoding_key: DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap(),
             tenant_id: Some(tenant_id),
             now: SYSTEM_TIME.clone(),
-            admin_role: "mzadmin".to_string(),
             refresh_drop_lru_size: DEFAULT_REFRESH_DROP_LRU_CACHE_SIZE,
             refresh_drop_factor: DEFAULT_REFRESH_DROP_FACTOR,
         },
@@ -2593,6 +2601,63 @@ async fn test_termination_races() {
     tokio::time::timeout(Duration::from_secs(30), check)
         .await
         .expect("coordinator did not survive an abandoned failed startup");
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+async fn test_session_owned_completion_after_role_drop() {
+    use mz_adapter::session::{EndTransactionAction, TransactionStatus};
+    use mz_postgres_util::{batch_execute, sql};
+
+    let server = test_util::TestHarness::default().start().await;
+    let admin = server.connect().await.unwrap();
+    batch_execute(&admin, sql!("CREATE ROLE completion_reader"))
+        .await
+        .unwrap();
+    let adapter = server.inner.adapter_client();
+    let session = adapter.new_session(
+        SessionConfig {
+            conn_id: adapter.new_conn_id().unwrap(),
+            uuid: Uuid::new_v4(),
+            user: "completion_reader".into(),
+            client_ip: Some(std::net::Ipv4Addr::LOCALHOST.into()),
+            external_metadata_rx: None,
+            helm_chart_version: None,
+            authenticator_kind: AuthenticatorKind::None,
+            groups: None,
+        },
+        Authenticated,
+    );
+    let mut session = adapter.startup(session).await.unwrap();
+    session.start_transaction(Some(1)).unwrap();
+    let stmt = mz_sql::parse::parse("SELECT 1").unwrap().pop().unwrap().ast;
+    session
+        .declare("completion_portal".into(), stmt, "SELECT 1".into())
+        .await
+        .unwrap();
+    batch_execute(&admin, sql!("DROP ROLE completion_reader"))
+        .await
+        .unwrap();
+
+    let before = adapter.metrics().frontend_transaction_completions.get();
+    let error = session
+        .end_transaction(EndTransactionAction::Commit)
+        .await
+        .unwrap_err();
+    assert_contains!(error.to_string(), "concurrently dropped");
+    assert_eq!(
+        adapter.metrics().frontend_transaction_completions.get(),
+        before + 1
+    );
+    assert!(matches!(
+        session.session().transaction(),
+        TransactionStatus::Default
+    ));
+    assert!(
+        session
+            .session()
+            .get_portal_unverified("completion_portal")
+            .is_none()
+    );
 }
 
 #[mz_ore::test]
@@ -3590,6 +3655,44 @@ fn test_invalid_webhook_body() {
 #[mz_ore::test]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
+fn test_webhook_source_url_follows_http_host_name() {
+    let data_dir = TempDir::new().unwrap();
+    let harness = test_util::TestHarness::default().data_directory(data_dir.path());
+
+    // The harness passes the address of its HTTP listener as the host name, and
+    // every start binds a new port, so a restart changes the host name.
+    let assert_url = |server: &test_util::TestServerWithRuntime| {
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        let url: String = client
+            .query_one(
+                "SELECT url FROM mz_internal.mz_webhook_sources WHERE name = 'webhook_text'",
+                &[],
+            )
+            .unwrap()
+            .get(0);
+        let port = server.http_local_addr().port();
+        assert_eq!(
+            url,
+            format!("https://localhost:{port}/api/webhook/materialize/public/webhook_text"),
+        );
+    };
+
+    {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        client
+            .batch_execute("CREATE SOURCE webhook_text FROM WEBHOOK BODY FORMAT TEXT")
+            .unwrap();
+        assert_url(&server);
+    }
+
+    let server = harness.start_blocking();
+    assert_url(&server);
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
 fn test_webhook_duplicate_headers() {
     let server = test_util::TestHarness::default().start_blocking();
 
@@ -3783,6 +3886,57 @@ async fn test_http_metrics() {
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
 #[cfg_attr(miri, ignore)]
 #[allow(clippy::disallowed_methods)]
+async fn test_session_end_does_not_force_group_commit() {
+    const SESSIONS: u64 = 100;
+    let server = test_util::TestHarness::default().start().await;
+    let watcher = server.connect().await.unwrap();
+    let live_sessions = || async {
+        watcher
+            .query_one("SELECT count(*) FROM mz_internal.mz_sessions", &[])
+            .await
+            .unwrap()
+            .get::<_, i64>(0)
+    };
+    let group_commits = || {
+        server
+            .metrics_registry
+            .gather()
+            .into_iter()
+            .find(|m| m.name() == "mz_append_table_duration_seconds")
+            .map_or(0, |m| m.get_metric()[0].get_histogram().get_sample_count())
+    };
+
+    let sessions_before = live_sessions().await;
+    let commits_before = group_commits();
+    let start = Instant::now();
+    for _ in 0..SESSIONS {
+        let client = server.connect().await.unwrap();
+        client.query_one("SELECT 1", &[]).await.unwrap();
+    }
+    Retry::default()
+        .max_duration(Duration::from_secs(30))
+        .retry_async(|_| async {
+            match live_sessions().await {
+                n if n == sessions_before => Ok(()),
+                n => Err(n),
+            }
+        })
+        .await
+        .expect("closed sessions should leave mz_sessions");
+    let elapsed = start.elapsed();
+    let commits = group_commits() - commits_before;
+
+    // Tables still advance about once a second, so allow those commits plus slack.
+    let allowed = elapsed.as_secs() + 5;
+    assert!(
+        commits <= allowed,
+        "{SESSIONS} sessions ending caused {commits} group commits in {elapsed:?}, allowed {allowed}",
+    );
+}
+
+#[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::disallowed_methods)]
 async fn test_statement_metrics() {
     let server = test_util::TestHarness::default().start().await;
 
@@ -3824,6 +3978,40 @@ async fn test_statement_metrics() {
             ("strategy", "constant"),
         ],
     );
+
+    // An HTTP or WebSocket result that needs no cluster gets the same strategy. The metric's
+    // `application_name` label holds only recognized names, so this uses the SQL Shell's.
+    let mut http_url = Url::parse(&format!("http://{}/api/sql", server.http_local_addr())).unwrap();
+    http_url
+        .query_pairs_mut()
+        .append_pair("options", r#"{"application_name":"web_console_shell"}"#);
+    let response = reqwest::Client::new()
+        .post(http_url)
+        .json(&serde_json::json!({"query": "SELECT 1"}))
+        .send()
+        .await
+        .unwrap();
+    assert!(response.status().is_success());
+    let strategy = server
+        .metrics_registry
+        .gather()
+        .into_iter()
+        .find(|m| m.name() == "mz_time_to_first_row_seconds")
+        .expect("mz_time_to_first_row_seconds metric should exist")
+        .get_metric()
+        .iter()
+        .find(|m| {
+            m.get_label()
+                .iter()
+                .any(|l| l.name() == "application_name" && l.value() == "web_console_shell")
+        })
+        .and_then(|m| {
+            m.get_label()
+                .iter()
+                .find(|l| l.name() == "strategy")
+                .map(|l| l.value().to_string())
+        });
+    assert_eq!(strategy.as_deref(), Some("constant"));
 
     // Each SELECT or SUBSCRIBE with an AS OF clause counts once per execution. A cursor's SUBSCRIBE
     // counts when FETCH runs it, not at DECLARE.
@@ -4077,7 +4265,7 @@ fn webhook_concurrency_limit() {
         .execute(
             "CREATE SOURCE webhook_text IN CLUSTER webhook_cluster FROM WEBHOOK \
              BODY FORMAT TEXT \
-             CHECK ( WITH(BODY) body IS NOT NULL AND mz_unsafe.mz_sleep(5) IS NULL )",
+             CHECK ( WITH(BODY) mz_unsafe.mz_sleep(length(body) * 5) IS NULL )",
             &[],
         )
         .expect("failed to create source");
@@ -4250,10 +4438,10 @@ fn webhook_max_request_size() {
         })
     };
 
-    // Default is 5 MiB: a 6 MiB body must be rejected with 413.
-    assert_eq!(post(6 * 1024 * 1024).as_u16(), 413);
+    const DEFAULT_LIMIT: usize = 5 * 1024 * 1024;
+    assert_eq!(post(DEFAULT_LIMIT + 1).as_u16(), 413);
 
-    // Raise the limit to 10 MiB and confirm the 6 MiB body is now accepted.
+    // Raise the limit to 10 MiB and confirm the same body is now accepted.
     mz_client
         .batch_execute("ALTER SYSTEM SET webhook_max_request_size_bytes = 10485760")
         .unwrap();
@@ -4262,13 +4450,13 @@ fn webhook_max_request_size() {
     Retry::default()
         .max_duration(std::time::Duration::from_secs(30))
         .retry(|_| {
-            if post(6 * 1024 * 1024).is_success() {
+            if post(DEFAULT_LIMIT + 1).is_success() {
                 Ok(())
             } else {
                 Err(())
             }
         })
-        .expect("6 MiB body accepted after raising the limit to 10 MiB");
+        .expect("body over the default accepted after raising the limit to 10 MiB");
 
     // Lower the limit below the default and confirm enforcement is live: a
     // body that would have been accepted at the default is now rejected.
@@ -4278,13 +4466,13 @@ fn webhook_max_request_size() {
     Retry::default()
         .max_duration(std::time::Duration::from_secs(30))
         .retry(|_| {
-            if post(2048).as_u16() == 413 {
+            if post(1024 + 1).as_u16() == 413 {
                 Ok(())
             } else {
                 Err(())
             }
         })
-        .expect("2 KiB body rejected after lowering the limit to 1 KiB");
+        .expect("body over 1 KiB rejected after lowering the limit to 1 KiB");
 }
 
 /// A `CHECK` expression that allocates a multiple of the request body must be refused rather than
@@ -4643,6 +4831,31 @@ fn copy_from() {
         .query("SELECT * FROM copy_from_test", &[])
         .expect("success");
     assert_eq!(rows.len(), 2);
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn copy_from_csv_batch_end_at_cr() {
+    let server = test_util::TestHarness::default().start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    client.execute("CREATE TABLE t (a text)", &[]).unwrap();
+
+    // Pgwire ends a batch after 2^20 blank lines. The CR of that line is the
+    // last byte of a message in the first run (1 + 275 * 3813 lines), and inside
+    // one large message in the second. A batch that ended at the CR would leave
+    // the LF to the next batch, where it is a blank line and one more row.
+    for (lines, messages) in [(3813, 400), (1_638_400, 1)] {
+        let message = format!("\n{}\r", "\r\n".repeat(lines - 1));
+        let mut writer = client.copy_in("COPY t FROM STDIN (FORMAT CSV)").unwrap();
+        for _ in 0..messages {
+            // The writer sends a write of over 4 KiB as one message.
+            writer.write_all(message.as_bytes()).unwrap();
+        }
+        writer.write_all(b"\n").unwrap();
+        let rows = usize::cast_from(writer.finish().unwrap());
+        assert_eq!(rows, 1 + messages * lines);
+    }
 }
 
 // Test that a cluster dropped mid transaction results in an error.
@@ -5178,6 +5391,106 @@ fn test_replacement_materialized_view_stale_expression_cache_entry_dropped_on_op
     }
 }
 
+// A pending replacement whose inputs are not readable at its target's write
+// frontier gets an as-of beyond that frontier. Bootstrapping must accept that
+// as-of instead of panicking in as-of selection, and applying the replacement
+// afterwards must succeed.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_replacement_materialized_view_ahead_of_target_survives_restart() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .data_directory(data_dir.path())
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".to_string(),
+            "true".to_string(),
+        );
+
+    {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for stmt in [
+            "CREATE CLUSTER c SIZE 'scale=1,workers=1'",
+            "CREATE TABLE t1 (a int)",
+            "INSERT INTO t1 VALUES (1)",
+            "CREATE MATERIALIZED VIEW mv IN CLUSTER c AS SELECT a FROM t1",
+        ] {
+            client.batch_execute(stmt).unwrap();
+        }
+        let row = client.query_one("SELECT a FROM mv", &[]).unwrap();
+        assert_eq!(row.get::<_, i32>(0), 1);
+
+        // Without replicas, the write frontier of `mv` stops advancing.
+        client
+            .batch_execute("ALTER CLUSTER c SET (REPLICATION FACTOR 0)")
+            .unwrap();
+        Retry::default()
+            .max_duration(Duration::from_secs(30))
+            .retry(|_| {
+                let replicas: i64 = client
+                    .query_one(
+                        "SELECT count(*) FROM mz_cluster_replicas r \
+                         JOIN mz_clusters c ON r.cluster_id = c.id WHERE c.name = 'c'",
+                        &[],
+                    )
+                    .unwrap()
+                    .get(0);
+                if replicas == 0 {
+                    Ok(())
+                } else {
+                    Err(format!("{replicas} replicas left"))
+                }
+            })
+            .unwrap();
+        std::thread::sleep(Duration::from_secs(2));
+
+        for stmt in [
+            "CREATE TABLE t2 (a int)",
+            "INSERT INTO t2 VALUES (2)",
+            "CREATE REPLACEMENT MATERIALIZED VIEW rp FOR mv IN CLUSTER c AS SELECT a FROM t2",
+        ] {
+            client.batch_execute(stmt).unwrap();
+        }
+
+        // `mz_frontiers` reports a new collection only after its first frontier
+        // update, so the comparison is NULL until then.
+        let ahead: bool = Retry::default()
+            .max_duration(Duration::from_secs(30))
+            .retry(|_| {
+                let ahead: Option<bool> = client
+                    .query_one(
+                        "SELECT
+                             (SELECT f.read_frontier FROM mz_internal.mz_frontiers f
+                              JOIN mz_tables t ON f.object_id = t.id WHERE t.name = 't2')
+                             >=
+                             (SELECT f.write_frontier FROM mz_internal.mz_frontiers f
+                              JOIN mz_materialized_views m ON f.object_id = m.id
+                              WHERE m.name = 'mv')",
+                        &[],
+                    )
+                    .unwrap()
+                    .get(0);
+                ahead.ok_or("frontiers not reported yet")
+            })
+            .unwrap();
+        assert!(ahead, "t2 must not be readable at the write frontier of mv");
+    }
+
+    {
+        let server = harness.start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        client
+            .batch_execute("ALTER CLUSTER c SET (REPLICATION FACTOR 1)")
+            .unwrap();
+        client
+            .batch_execute("ALTER MATERIALIZED VIEW mv APPLY REPLACEMENT rp")
+            .unwrap();
+        let row = client.query_one("SELECT a FROM mv", &[]).unwrap();
+        assert_eq!(row.get::<_, i32>(0), 2);
+    }
+}
+
 #[mz_ore::test(tokio::test(flavor = "multi_thread", worker_threads = 1))]
 #[cfg_attr(miri, ignore)] // too slow
 #[allow(clippy::disallowed_methods)]
@@ -5309,7 +5622,7 @@ async fn test_cert_reloading() {
         description: None,
         created_at: Utc::now(),
     }];
-    let roles = Vec::new();
+    let roles = vec!["MaterializePlatform".to_string()];
     let users = BTreeMap::from([(
         email.clone(),
         UserConfig {
@@ -5354,7 +5667,6 @@ async fn test_cert_reloading() {
             decoding_key: DecodingKey::from_rsa_pem(&ca.pkey.public_key_to_pem().unwrap()).unwrap(),
             tenant_id: Some(tenant_id),
             now: SYSTEM_TIME.clone(),
-            admin_role: "mzadmin".to_string(),
             refresh_drop_lru_size: DEFAULT_REFRESH_DROP_LRU_CACHE_SIZE,
             refresh_drop_factor: DEFAULT_REFRESH_DROP_FACTOR,
         },
@@ -5736,11 +6048,13 @@ fn run_mcp_datadriven_inner(
 
         let agents_url = format!("http://{}/api/mcp/agent", server.http_local_addr());
         let developer_url = format!("http://{}/api/mcp/developer", server.http_local_addr());
+        let unified_url = format!("http://{}/api/mcp", server.http_local_addr());
 
         f.run(|tc| {
             let url = match tc.directive.as_str() {
                 "mcp-agent" => &agents_url,
                 "mcp-developer" => &developer_url,
+                "mcp-unified" => &unified_url,
                 // Setup SQL, executed over pgwire as the default HTTP user
                 // (the role the MCP endpoints run as), e.g. to create user
                 // objects for the `query` tool to target.
@@ -5862,6 +6176,18 @@ fn test_mcp_agent_restricted() {
     run_mcp_datadriven_restricted("tests/testdata/mcp/agent_restricted", harness);
 }
 
+/// Tests the unified `/api/mcp` route. The agent route is on too, so the file
+/// also covers `list_data_products` there.
+#[mz_ore::test]
+fn test_mcp_unified() {
+    let harness = test_util::TestHarness::default()
+        .with_mcp_routes(true, false)
+        .with_mcp_unified_route()
+        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "true".to_string());
+    run_mcp_datadriven("tests/testdata/mcp/unified", harness);
+}
+
 /// Tests that the MCP agent endpoint returns 503 when the feature flag is disabled.
 #[mz_ore::test]
 fn test_mcp_agent_disabled() {
@@ -5877,14 +6203,15 @@ fn test_mcp_cors_allows_transport_headers() {
     let origin = "https://browser-client.example";
     let server = test_util::TestHarness::default()
         .with_mcp_routes(true, true)
+        .with_mcp_unified_route()
         .with_cors_allowed_origin(origin)
         .start_blocking();
     let headers = ["mcp-protocol-version", "mcp-method", "mcp-name"];
-    for route in ["agent", "developer"] {
+    for route in ["/api/mcp/agent", "/api/mcp/developer", "/api/mcp"] {
         let response = Client::new()
             .request(
                 reqwest::Method::OPTIONS,
-                format!("http://{}/api/mcp/{route}", server.http_local_addr()),
+                format!("http://{}{route}", server.http_local_addr()),
             )
             .header(ORIGIN, origin)
             .header("access-control-request-method", "POST")
@@ -5911,11 +6238,7 @@ fn test_mcp_cors_allows_transport_headers() {
 fn test_mcp_agent_protocol_2026_07_28() {
     let harness = test_util::TestHarness::default()
         .with_mcp_routes(true, false)
-        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
-        .with_system_parameter_default(
-            "enable_mcp_protocol_2026_07_28".to_string(),
-            "true".to_string(),
-        );
+        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string());
     run_mcp_datadriven("tests/testdata/mcp/agent_2026_07_28", harness);
 }
 
@@ -5924,11 +6247,7 @@ fn test_mcp_agent_protocol_2026_07_28() {
 fn test_mcp_developer_protocol_2026_07_28() {
     let harness = test_util::TestHarness::default()
         .with_mcp_routes(false, true)
-        .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
-        .with_system_parameter_default(
-            "enable_mcp_protocol_2026_07_28".to_string(),
-            "true".to_string(),
-        );
+        .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string());
     run_mcp_datadriven("tests/testdata/mcp/developer_2026_07_28", harness);
 }
 
@@ -6014,19 +6333,13 @@ fn test_mcp_developer_request_timeout() {
         }),
     );
 
-    // The request is still answered: a timeout is a JSON-RPC error, not a hang
-    // and not a 5xx.
+    // The request is still answered: a timed out tool call is a failed tool
+    // run, not a hang and not a 5xx.
     assert_eq!(status, StatusCode::OK);
-    let message = body["error"]["message"].as_str().unwrap_or_default();
+    let message = mcp_tool_error(body);
     assert!(
         message.contains("timed out"),
-        "expected a timeout error, got: {body}"
-    );
-    assert_eq!(body["error"]["code"].as_i64(), Some(-32603), "{body}");
-    assert_eq!(
-        body["error"]["data"]["error_type"].as_str(),
-        Some("ExecutionError"),
-        "{body}"
+        "expected a timeout error, got: {message}"
     );
 }
 
@@ -6120,18 +6433,11 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    // Unqualified mz_leak must not resolve to the user view.
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"].is_object(),
-        "unqualified mz_leak should not resolve to the user view, got: {body}"
-    );
-    let result_text = body
-        .get("result")
-        .and_then(|r| r["content"].get(0))
-        .and_then(|c| c["text"].as_str())
-        .unwrap_or("");
-    assert!(
-        !result_text.contains("leaked_secret"),
-        "user view contents must not leak through MCP, got: {body}"
+        !message.contains("leaked_secret"),
+        "user view contents must not leak through MCP, got: {message}"
     );
 
     // Explicit qualification with a non-system schema is still rejected by the
@@ -6149,12 +6455,10 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("non-system"),
-        "public.mz_leak should be rejected by the validator, got: {body}"
+        message.contains("non-system"),
+        "public.mz_leak should be rejected by the validator, got: {message}"
     );
 
     // Same attack via the `pg_` prefix: unqualified `pg_leak` must not
@@ -6172,18 +6476,11 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    // Unqualified pg_leak must not resolve to the user view.
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"].is_object(),
-        "unqualified pg_leak should not resolve to the user view, got: {body}"
-    );
-    let result_text = body
-        .get("result")
-        .and_then(|r| r["content"].get(0))
-        .and_then(|c| c["text"].as_str())
-        .unwrap_or("");
-    assert!(
-        !result_text.contains("pg_leaked_secret"),
-        "user view contents must not leak through MCP, got: {body}"
+        !message.contains("pg_leaked_secret"),
+        "user view contents must not leak through MCP, got: {message}"
     );
 
     // And qualified `public.pg_leak` is rejected by the validator, same as
@@ -6201,12 +6498,10 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
+    let message = mcp_tool_error(body);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("non-system"),
-        "public.pg_leak should be rejected by the validator, got: {body}"
+        message.contains("non-system"),
+        "public.pg_leak should be rejected by the validator, got: {message}"
     );
 
     // Legitimate unqualified system queries must still work: the tight
@@ -6224,15 +6519,173 @@ fn test_mcp_developer_search_path_defense() {
         }),
     );
     assert_eq!(status, StatusCode::OK);
-    assert!(
-        body["error"].is_null(),
-        "legitimate unqualified system query should succeed, got: {body}"
-    );
-    let result_text = body["result"]["content"][0]["text"].as_str().unwrap();
+    let result_text = mcp_tool_text(body);
     assert!(
         result_text.contains("materialize"),
         "query should return the default database, got: {result_text}"
     );
+}
+
+/// A database-local schema takes precedence over a system schema of the same
+/// name, and the reserved-prefix check does not cover quoted spellings like
+/// `"MZ_CATALOG"`.
+#[mz_ore::test]
+#[allow(clippy::disallowed_methods)]
+fn test_mcp_developer_schema_shadowing() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_routes(false, true)
+        .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
+        .start_blocking();
+    let developer_url = format!("http://{}/api/mcp/developer", server.http_local_addr());
+    let mut super_user = server
+        .pg_config_internal()
+        .user(&SYSTEM_USER.name)
+        .connect(postgres::NoTls)
+        .unwrap();
+    let user = &HTTP_DEFAULT_USER.name;
+    super_user
+        .batch_execute(&format!("CREATE ROLE {user}"))
+        .unwrap();
+    super_user
+        .batch_execute(&format!(
+            "GRANT ALL PRIVILEGES ON DATABASE materialize TO {user}"
+        ))
+        .unwrap();
+    for (schema, views) in [
+        (
+            "information_schema",
+            &["info_leak", "mz_leak", "tables"][..],
+        ),
+        (r#""MZ_CATALOG""#, &["leak", "mz_tables"][..]),
+        (r#""INFORMATION_SCHEMA""#, &["tables"][..]),
+    ] {
+        super_user
+            .batch_execute(&format!("CREATE SCHEMA materialize.{schema}"))
+            .unwrap();
+        super_user
+            .batch_execute(&format!(
+                "GRANT ALL PRIVILEGES ON SCHEMA materialize.{schema} TO {user}"
+            ))
+            .unwrap();
+        for view in views {
+            super_user
+                .batch_execute(&format!(
+                    "CREATE VIEW materialize.{schema}.{view} AS \
+                     SELECT 'leaked_secret'::text AS name, 'leaked_secret'::text AS table_schema"
+                ))
+                .unwrap();
+        }
+        super_user
+            .batch_execute(&format!(
+                "GRANT SELECT ON ALL TABLES IN SCHEMA materialize.{schema} TO {user}"
+            ))
+            .unwrap();
+    }
+    // Without the pinned search_path, an unqualified name left unbound because
+    // it matches a CTE would resolve to this view.
+    for stmt in [
+        "CREATE VIEW materialize.public.mz_cte_leak AS SELECT 'leaked_secret'::text AS name"
+            .to_string(),
+        format!("GRANT SELECT ON materialize.public.mz_cte_leak TO {user}"),
+        format!("ALTER ROLE {user} SET search_path TO public"),
+    ] {
+        super_user.batch_execute(&stmt).unwrap();
+    }
+
+    let query = |id: u64, sql: &str| {
+        let (status, body) = mcp_post(
+            &developer_url,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": "query_system_catalog", "arguments": {"sql_query": sql}}
+            }),
+        );
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            !body.to_string().contains("leaked_secret"),
+            "{sql} must not read a user schema, got: {body}"
+        );
+        body
+    };
+
+    for (id, sql) in [
+        (1, "SELECT * FROM information_schema.info_leak"),
+        (2, "SELECT * FROM materialize.information_schema.info_leak"),
+        (3, "SELECT * FROM mz_leak"),
+        (4, r#"SELECT * FROM "MZ_CATALOG".leak"#),
+        (5, r#"SELECT * FROM "INFORMATION_SCHEMA".tables"#),
+        (11, r#"SHOW CREATE VIEW "MZ_CATALOG".leak"#),
+        (12, "SHOW CREATE VIEW materialize.public.mz_cte_leak"),
+        (13, r#"SHOW COLUMNS FROM "MZ_CATALOG".leak"#),
+        (14, r#"SHOW VIEWS FROM "MZ_CATALOG""#),
+        (15, r#"EXPLAIN OPTIMIZED PLAN FOR VIEW "MZ_CATALOG".leak"#),
+        (
+            16,
+            "EXPLAIN OPTIMIZED PLAN FOR VIEW information_schema.info_leak",
+        ),
+        (20, "SHOW VIEWS FROM information_schema"),
+        (21, "SHOW VIEWS FROM materialize.information_schema"),
+        (22, "SHOW OBJECTS FROM information_schema"),
+    ] {
+        let message = mcp_tool_error(query(id, sql));
+        assert!(
+            message.starts_with("Query validation failed"),
+            "{sql} should fail validation, got: {message}"
+        );
+    }
+
+    // The outer `mz_cte_leak` is out of the CTE's scope.
+    let body = query(
+        6,
+        "SELECT * FROM (WITH mz_cte_leak AS (SELECT 1) SELECT * FROM mz_cte_leak) x, \
+         mz_cte_leak, mz_catalog.mz_databases",
+    );
+    mcp_tool_error(body);
+
+    // Names of system relations read the system relation, even while a user
+    // schema could take the name.
+    for (id, sql, expected) in [
+        (
+            7,
+            "SELECT name FROM materialize.mz_catalog.mz_databases WHERE name = 'materialize'",
+            "materialize",
+        ),
+        (
+            8,
+            "SELECT table_name FROM information_schema.tables \
+             WHERE table_schema = 'mz_catalog' AND table_name = 'mz_tables'",
+            "mz_tables",
+        ),
+        (
+            9,
+            "SELECT mz_databases.name FROM mz_catalog.mz_databases \
+             WHERE mz_databases.name = 'materialize'",
+            "materialize",
+        ),
+        (
+            10,
+            "SELECT t.name FROM mz_objects t WHERE t.name = 'mz_views'",
+            "mz_views",
+        ),
+        (17, "SHOW CREATE VIEW mz_catalog.mz_objects", "mz_objects"),
+        (18, "SHOW COLUMNS FROM mz_tables", "owner_id"),
+        (
+            19,
+            "EXPLAIN OPTIMIZED PLAN FOR INDEX mz_internal.mz_show_databases_ind",
+            "mz_show_databases",
+        ),
+    ] {
+        let body = query(id, sql);
+        let text = body["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            text.contains(expected),
+            "{sql} should read the system relation, got: {body}"
+        );
+    }
 }
 
 /// Pins that the developer MCP endpoint is an RBAC pass-through: the same
@@ -6302,19 +6755,17 @@ fn test_mcp_developer_rbac_passthrough() {
             .unwrap();
     }
 
-    // The developer `query` tool wraps adapter errors in `result.isError`
-    // rather than raising a JSON-RPC `error`, so both shapes have to be
-    // handled here.
-    let error_message = |body: &serde_json::Value| -> String {
-        if let Some(msg) = body["error"]["message"].as_str() {
-            return msg.to_string();
+    // An empty string means the query succeeded.
+    let error_message = |body: serde_json::Value| -> String {
+        let result = serde_json::from_value::<McpToolCallResponse>(body.clone())
+            .ok()
+            .and_then(|response| response.result)
+            .unwrap_or_else(|| panic!("expected a tool result: {body}"));
+        if result.is_error {
+            result.content.into_iter().map(|c| c.text).collect()
+        } else {
+            String::new()
         }
-        if body["result"]["isError"].as_bool() == Some(true) {
-            if let Some(text) = body["result"]["content"][0]["text"].as_str() {
-                return text.to_string();
-            }
-        }
-        String::new()
     };
 
     let mcp_query = |sql: &str, id: i64| -> String {
@@ -6331,7 +6782,7 @@ fn test_mcp_developer_rbac_passthrough() {
             }),
         );
         assert_eq!(status, StatusCode::OK, "unexpected HTTP status for {sql}");
-        error_message(&body)
+        error_message(body)
     };
 
     let pgwire_query = |sql: &str| -> String {
@@ -6526,6 +6977,226 @@ fn test_mcp_developer_honors_x_materialize_user_header() {
         "MCP developer on the internal listener must resolve the session to mz_support \
          via injected x-materialize-user header, got result: {result_text}, full body: {body}"
     );
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::disallowed_methods)]
+fn test_mcp_unified_returns_503_when_flag_is_off() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_unified_route()
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "false".to_string())
+        .start_blocking();
+    let (status, _) = mcp_post(
+        &format!("http://{}/api/mcp", server.http_local_addr()),
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+    );
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+}
+
+/// `/api/mcp` on the internal listener honors `x-materialize-user`, the same
+/// as `/api/mcp/developer` (CLO-158), and tags its sessions `mz_mcp`.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::disallowed_methods)]
+fn test_mcp_unified_honors_x_materialize_user_header() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_unified_route()
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "true".to_string())
+        .start_blocking();
+
+    let res = Client::new()
+        .post(format!(
+            "http://{}/api/mcp",
+            server.internal_http_local_addr()
+        ))
+        .header("x-materialize-user", "mz_support")
+        .json(&serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "query",
+                "arguments": {
+                    "cluster": "mz_catalog_server",
+                    "sql_query": "SELECT current_user, current_setting('application_name')"
+                }
+            }
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body: serde_json::Value = res.json().unwrap();
+    let result_text = body["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(
+        result_text.contains("mz_support"),
+        "/api/mcp must resolve the session to the injected user, got: {body}"
+    );
+    assert!(
+        result_text.contains("mz_mcp\""),
+        "/api/mcp sessions must set application_name to mz_mcp, got: {body}"
+    );
+}
+
+/// `/api/mcp` keeps its `query` tool when the agent and developer routes have
+/// theirs turned off. `enable_mcp_unified` alone gates the route.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)]
+fn test_mcp_unified_ignores_route_query_flags() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_unified_route()
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "true".to_string())
+        .with_system_parameter_default(
+            "enable_mcp_agent_query_tool".to_string(),
+            "false".to_string(),
+        )
+        .with_system_parameter_default(
+            "enable_mcp_developer_query_tool".to_string(),
+            "false".to_string(),
+        )
+        .with_system_parameter_default(
+            "enable_mcp_agent_read_data_product_tool".to_string(),
+            "false".to_string(),
+        )
+        .start_blocking();
+    let post = |json: serde_json::Value| {
+        let res = Client::new()
+            .post(format!(
+                "http://{}/api/mcp",
+                server.internal_http_local_addr()
+            ))
+            .header("x-materialize-user", "mz_system")
+            .json(&json)
+            .send()
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        res.json::<serde_json::Value>().unwrap()
+    };
+
+    let body = post(serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}));
+    let names: Vec<&str> = body["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["list_data_products", "get_data_product_details", "query"]
+    );
+
+    let body = post(serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "query",
+            "arguments": {"cluster": "mz_catalog_server", "sql_query": "SELECT 42"}
+        }
+    }));
+    let text = body["result"]["content"][0]["text"].as_str().unwrap_or("");
+    assert!(text.contains("42"), "query should run on /api/mcp: {body}");
+}
+
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)]
+#[allow(clippy::disallowed_methods)]
+fn test_mcp_query_rejects_side_effecting_functions() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_routes(true, true)
+        .with_mcp_unified_route()
+        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
+        .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "true".to_string())
+        .start_blocking();
+    let mut target = server
+        .pg_config_internal()
+        .user(&SYSTEM_USER.name)
+        .connect(postgres::NoTls)
+        .unwrap();
+    let pid: i32 = target
+        .query_one("SELECT pg_backend_pid()", &[])
+        .unwrap()
+        .get(0);
+
+    for route in ["/api/mcp/agent", "/api/mcp/developer", "/api/mcp"] {
+        let res = Client::new()
+            .post(format!(
+                "http://{}{route}",
+                server.internal_http_local_addr()
+            ))
+            .header("x-materialize-user", &SYSTEM_USER.name)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "query",
+                    "arguments": {
+                        "cluster": "mz_catalog_server",
+                        "sql_query": format!("SELECT pg_cancel_backend({pid})"),
+                    }
+                }
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let message = mcp_tool_error(res.json().unwrap());
+        assert!(
+            message.contains("pg_cancel_backend"),
+            "{route}: unexpected error: {message}"
+        );
+    }
+}
+
+/// A `tools/call` response, typed as far as the MCP tests read it.
+#[derive(Debug, serde::Deserialize)]
+struct McpToolCallResponse {
+    result: Option<McpToolCallResult>,
+    error: Option<serde::de::IgnoredAny>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct McpToolCallResult {
+    content: Vec<McpTextContent>,
+    #[serde(rename = "isError")]
+    is_error: bool,
+}
+
+#[derive(Debug, serde::Deserialize)]
+struct McpTextContent {
+    text: String,
+}
+
+/// Returns the text of a failed tool run. Panics unless `body` is a result with
+/// `isError` set.
+fn mcp_tool_error(body: serde_json::Value) -> String {
+    let response: McpToolCallResponse = serde_json::from_value(body.clone())
+        .unwrap_or_else(|e| panic!("not a tools/call response ({e}): {body}"));
+    assert!(
+        response.error.is_none(),
+        "expected an isError result: {body}"
+    );
+    let result = response
+        .result
+        .unwrap_or_else(|| panic!("expected a result: {body}"));
+    assert!(result.is_error, "expected isError: {body}");
+    result.content.into_iter().map(|c| c.text).collect()
+}
+
+/// Returns the text of a successful tool run. Panics on an error of either kind.
+fn mcp_tool_text(body: serde_json::Value) -> String {
+    let response: McpToolCallResponse = serde_json::from_value(body.clone())
+        .unwrap_or_else(|e| panic!("not a tools/call response ({e}): {body}"));
+    assert!(
+        response.error.is_none(),
+        "unexpected JSON-RPC error: {body}"
+    );
+    let result = response
+        .result
+        .unwrap_or_else(|| panic!("expected a result: {body}"));
+    assert!(!result.is_error, "unexpected isError: {body}");
+    result.content.into_iter().map(|c| c.text).collect()
 }
 
 /// Helper to POST a JSON-RPC request to an MCP endpoint and return the parsed response.
@@ -7033,10 +7704,7 @@ fn test_mcp_agent_with_data_product() {
     );
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Data product not found"),
+        mcp_tool_error(body).contains("Data product not found"),
         "SQL injection in name should be safely handled"
     );
 
@@ -7055,10 +7723,7 @@ fn test_mcp_agent_with_data_product() {
     );
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("Invalid data product name"),
+        mcp_tool_error(body).contains("Invalid data product name"),
         "SQL injection in read_data_product name should be rejected by validation"
     );
 
@@ -7079,10 +7744,7 @@ fn test_mcp_agent_with_data_product() {
     // The cluster name is escaped, so this should fail as an invalid cluster, not execute
     // injection. It may be a query execution error (bad cluster name) which is fine - the key
     // is no injection.
-    assert!(
-        body["error"].is_object(),
-        "injection in cluster should produce an error, not succeed"
-    );
+    mcp_tool_error(body);
 }
 
 /// Verifies that the `WWW-Authenticate` challenge on a 401 for an MCP
@@ -7104,12 +7766,13 @@ fn test_mcp_unauth_emits_bearer_and_basic_challenges() {
     let server = test_util::TestHarness::default()
         .with_oidc_auth(None, None, None, None)
         .with_mcp_routes(true, true)
+        .with_mcp_unified_route()
         .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
         .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
         .start_blocking();
 
-    for endpoint in ["agent", "developer"] {
-        let url = format!("http://{}/api/mcp/{endpoint}", server.http_local_addr());
+    for endpoint in ["/api/mcp/agent", "/api/mcp/developer", "/api/mcp"] {
+        let url = format!("http://{}{endpoint}", server.http_local_addr());
         let res = Client::new()
             .post(&url)
             .header("Content-Type", "application/json")
@@ -7132,7 +7795,7 @@ fn test_mcp_unauth_emits_bearer_and_basic_challenges() {
                 && c.contains("resource_metadata=")
                 && c.contains("/.well-known/oauth-protected-resource")
                 && c.contains("scope=\"mcp.read\"")),
-            "expected a Bearer challenge with resource_metadata AND scope on /api/mcp/{endpoint}, got: {challenges:?}",
+            "expected a Bearer challenge with resource_metadata AND scope on {endpoint}, got: {challenges:?}",
         );
         assert!(
             challenges.iter().any(|c| c.starts_with("Basic ")),
@@ -7152,6 +7815,7 @@ fn test_mcp_unauth_on_password_listener_does_not_advertise_oauth() {
     let server = test_util::TestHarness::default()
         .with_password_auth(Password("mz_system_password".to_string()))
         .with_mcp_routes(true, true)
+        .with_mcp_unified_route()
         .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
         .with_system_parameter_default("enable_mcp_developer".to_string(), "true".to_string())
         .with_system_parameter_default(
@@ -7160,12 +7824,9 @@ fn test_mcp_unauth_on_password_listener_does_not_advertise_oauth() {
         )
         .start_blocking();
 
-    for endpoint in ["agent", "developer"] {
+    for endpoint in ["/api/mcp/agent", "/api/mcp/developer", "/api/mcp"] {
         let res = Client::new()
-            .post(&format!(
-                "http://{}/api/mcp/{endpoint}",
-                server.http_local_addr()
-            ))
+            .post(&format!("http://{}{endpoint}", server.http_local_addr()))
             .header("Content-Type", "application/json")
             .body(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
             .send()
@@ -7179,11 +7840,11 @@ fn test_mcp_unauth_on_password_listener_does_not_advertise_oauth() {
             .collect();
         assert!(
             challenges.iter().any(|c| c.starts_with("Basic ")),
-            "Password listener should still emit Basic on /api/mcp/{endpoint}: {challenges:?}",
+            "Password listener should still emit Basic on {endpoint}: {challenges:?}",
         );
         assert!(
             !challenges.iter().any(|c| c.starts_with("Bearer ")),
-            "Password listener MUST NOT advertise OAuth on /api/mcp/{endpoint}: {challenges:?}",
+            "Password listener MUST NOT advertise OAuth on {endpoint}: {challenges:?}",
         );
     }
 
@@ -7331,6 +7992,7 @@ fn test_oauth_protected_resource_metadata_path_suffixed_aliases() {
 
     for suffix in [
         "/.well-known/oauth-protected-resource",
+        "/.well-known/oauth-protected-resource/api/mcp",
         "/.well-known/oauth-protected-resource/api/mcp/agent",
         "/.well-known/oauth-protected-resource/api/mcp/developer",
     ] {
@@ -7349,9 +8011,26 @@ fn test_oauth_protected_resource_metadata_path_suffixed_aliases() {
         assert_eq!(
             authorization_servers,
             vec!["https://issuer.test.example.com".to_string()],
-            "all three URIs must serve the same metadata document",
+            "every URI must serve the same metadata document",
         );
     }
+
+    // RFC 9728 §3.3: clients reject a document whose `resource` differs from
+    // the URL they built the well-known URI from.
+    let res = Client::new()
+        .get(&format!(
+            "http://{}/.well-known/oauth-protected-resource/api/mcp",
+            server.http_local_addr()
+        ))
+        .send()
+        .unwrap();
+    let body: serde_json::Value = res.json().unwrap();
+    let resource = body["resource"].as_str().expect("resource is a string");
+    let path = url::Url::parse(resource)
+        .expect("resource is a URL")
+        .path()
+        .to_string();
+    assert_eq!(path, "/api/mcp", "unexpected resource {resource}");
 }
 
 /// An `oidc_issuer` value that does not parse as a URL must NOT be
@@ -7519,10 +8198,13 @@ fn test_oauth_protected_resource_metadata_404_on_no_auth_listener() {
 fn test_mcp_metrics() {
     let server = test_util::TestHarness::default()
         .with_mcp_routes(true, false)
+        .with_mcp_unified_route()
         .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
+        .with_system_parameter_default("enable_mcp_unified".to_string(), "true".to_string())
         .start_blocking();
 
     let agents_url = format!("http://{}/api/mcp/agent", server.http_local_addr());
+    let unified_url = format!("http://{}/api/mcp", server.http_local_addr());
 
     // Exercise three distinct request shapes:
     //   1. `initialize`: succeeds.
@@ -7530,6 +8212,8 @@ fn test_mcp_metrics() {
     //   3. `tools/call` for `read_data_product` with a nonexistent name: the request itself
     //      completes with an MCP error (`DataProductNotFound`), which both `requests_total` and
     //      `tool_calls_total` should reflect via the status label.
+    //   4. `tools/call` on `/api/mcp` with the old name `get_data_products`: recorded under the
+    //      `unified` endpoint label and the route's own tool name, `list_data_products`.
 
     let (status, _) = mcp_post(
         &agents_url,
@@ -7562,6 +8246,17 @@ fn test_mcp_metrics() {
                 "name": "read_data_product",
                 "arguments": {"name": "nonexistent_product"}
             }
+        }),
+    );
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = mcp_post(
+        &unified_url,
+        serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "get_data_products"}
         }),
     );
     assert_eq!(status, StatusCode::OK);
@@ -7661,8 +8356,33 @@ fn test_mcp_metrics() {
         1.0,
     );
 
-    // tool_call_duration_seconds: the single tools/call above should
-    // produce exactly one histogram observation.
+    assert_eq!(
+        find_counter(
+            &gathered,
+            "mz_mcp_requests_total",
+            &[
+                ("endpoint_type", "unified"),
+                ("method", "tools/call"),
+                ("status", "ok"),
+            ],
+        ),
+        1.0,
+    );
+    assert_eq!(
+        find_counter(
+            &gathered,
+            "mz_mcp_tool_calls_total",
+            &[
+                ("endpoint_type", "unified"),
+                ("tool_name", "list_data_products"),
+                ("status", "ok"),
+            ],
+        ),
+        1.0,
+    );
+
+    // tool_call_duration_seconds: each tools/call above produces one
+    // histogram observation.
     let duration = gathered
         .iter()
         .find(|m| m.name() == "mz_mcp_tool_call_duration_seconds")
@@ -7673,8 +8393,8 @@ fn test_mcp_metrics() {
         .map(|m| m.get_histogram().get_sample_count())
         .sum();
     assert_eq!(
-        total_samples, 1,
-        "tool_call_duration_seconds should record exactly 1 sample",
+        total_samples, 2,
+        "tool_call_duration_seconds should record exactly 2 samples",
     );
 }
 
@@ -7781,7 +8501,8 @@ fn test_mcp_agent_runtime_flag_toggle() {
 
 /// Tests that the MCP agent endpoint respects RBAC: data products are visible
 /// to any user with SELECT on the view. Cluster USAGE is not required for
-/// discovery — the view appears with a NULL cluster if no accessible index exists.
+/// discovery: a materialized view the role cannot reach the cluster of appears
+/// with a NULL cluster.
 #[mz_ore::test]
 #[allow(clippy::disallowed_methods)]
 fn test_mcp_agent_rbac() {
@@ -7919,10 +8640,7 @@ fn test_mcp_agent_rbac() {
     );
     assert_eq!(status, StatusCode::OK);
     assert!(
-        body["error"]["message"]
-            .as_str()
-            .unwrap_or("")
-            .contains("Data product not found"),
+        mcp_tool_error(body).contains("Data product not found"),
         "read_data_product should fail with not-found when SELECT is revoked"
     );
 
@@ -7938,6 +8656,96 @@ fn test_mcp_agent_rbac() {
     assert!(
         products_visible(&body),
         "product should reappear after re-granting SELECT"
+    );
+}
+
+/// A materialized view whose only index sits on a cluster the role cannot use
+/// is advertised with a null cluster. `query` must still read it when the
+/// agent omits `cluster` (DEX-71).
+#[mz_ore::test]
+#[allow(clippy::disallowed_methods)]
+fn test_mcp_agent_query_reads_null_cluster_product() {
+    let server = test_util::TestHarness::default()
+        .with_mcp_routes(true, false)
+        .with_system_parameter_default("enable_mcp_agent".to_string(), "true".to_string())
+        .start_blocking();
+
+    let agents_url = format!("http://{}/api/mcp/agent", server.http_local_addr());
+
+    let mut super_user = server
+        .pg_config_internal()
+        .user(&SYSTEM_USER.name)
+        .connect(postgres::NoTls)
+        .unwrap();
+    let user = &HTTP_DEFAULT_USER.name;
+    for stmt in [
+        format!("CREATE ROLE {user}"),
+        format!("GRANT USAGE ON DATABASE materialize TO {user}"),
+        format!("GRANT USAGE ON SCHEMA materialize.public TO {user}"),
+        "CREATE CLUSTER hidden REPLICAS ()".to_string(),
+        "CREATE MATERIALIZED VIEW null_cluster_product IN CLUSTER quickstart AS SELECT 42::int AS id"
+            .to_string(),
+        "CREATE INDEX null_cluster_product_idx IN CLUSTER hidden ON null_cluster_product (id)"
+            .to_string(),
+        format!("GRANT SELECT ON null_cluster_product TO {user}"),
+    ] {
+        super_user.batch_execute(&stmt).unwrap();
+    }
+
+    let call = |id: u64, name: &str, arguments: serde_json::Value| {
+        mcp_post(
+            &agents_url,
+            serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        )
+    };
+    let product = "\"materialize\".\"public\".\"null_cluster_product\"";
+    let sql_query = format!("SELECT id FROM {product}");
+
+    let (status, body) = call(
+        1,
+        "get_data_product_details",
+        serde_json::json!({"name": product}),
+    );
+    assert_eq!(status, StatusCode::OK);
+    let rows: serde_json::Value =
+        serde_json::from_str(body["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    // Column 1 of `mz_mcp_data_product_details` is `cluster`.
+    assert!(
+        rows[0][1].is_null(),
+        "the hidden index cluster should be advertised as null: {rows}"
+    );
+
+    for arguments in [
+        serde_json::json!({"sql_query": sql_query}),
+        serde_json::json!({"cluster": null, "sql_query": sql_query}),
+    ] {
+        let (status, body) = call(2, "query", arguments.clone());
+        assert_eq!(status, StatusCode::OK);
+        let text = mcp_tool_text(body);
+        assert!(text.contains("42"), "{arguments} returned {text}");
+    }
+
+    // `read_data_product` without an override falls back the same way.
+    let (status, body) = call(4, "read_data_product", serde_json::json!({"name": product}));
+    assert_eq!(status, StatusCode::OK);
+    let text = mcp_tool_text(body);
+    assert!(text.contains("42"), "read_data_product returned {text}");
+
+    let (status, body) = call(
+        3,
+        "query",
+        serde_json::json!({"cluster": "hidden", "sql_query": sql_query}),
+    );
+    assert_eq!(status, StatusCode::OK);
+    let error = mcp_tool_error(body);
+    assert!(
+        error.contains("permission denied"),
+        "naming the hidden cluster should be refused: {error}"
     );
 }
 
@@ -8167,6 +8975,64 @@ fn test_startup_only_system_var_warns() {
     );
 }
 
+#[mz_ore::test]
+#[allow(clippy::disallowed_methods)]
+fn test_alter_system_session_default_notice() {
+    let server = test_util::TestHarness::default().start_blocking();
+
+    let (tx, mut rx) = futures::channel::mpsc::unbounded();
+    let mut client = server
+        .pg_config_internal()
+        .notice_callback(move |notice| tx.unbounded_send(notice).expect("send notice"))
+        .connect(postgres::NoTls)
+        .unwrap();
+
+    const NOTICE: &str = "this will have no effect on the current session";
+    let mut notified = |stmt: &str| -> bool {
+        client.batch_execute(stmt).unwrap();
+        let notices: Vec<postgres::error::DbError> =
+            std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        notices
+            .iter()
+            .any(|notice| notice.message().contains(NOTICE))
+    };
+
+    for stmt in [
+        "ALTER SYSTEM SET statement_timeout = '2min'",
+        "ALTER SYSTEM RESET statement_timeout",
+        "ALTER SYSTEM SET statement_logging_default_sample_rate = 0.5",
+        "ALTER SYSTEM RESET statement_logging_default_sample_rate",
+    ] {
+        assert!(notified(stmt), "session default: {stmt} did not notify");
+    }
+    for stmt in [
+        "ALTER SYSTEM SET enable_refresh_every_mvs = true",
+        "ALTER SYSTEM RESET enable_refresh_every_mvs",
+    ] {
+        assert!(!notified(stmt), "system-only var: {stmt} notified");
+    }
+
+    for stmt in [
+        "ALTER SYSTEM SET statement_timeout = '2min'",
+        "ALTER SYSTEM SET statement_logging_default_sample_rate = 0.5",
+    ] {
+        notified(stmt);
+        assert!(
+            notified("ALTER SYSTEM RESET ALL"),
+            "RESET ALL after {stmt} did not notify"
+        );
+    }
+    assert!(
+        !notified("ALTER SYSTEM RESET ALL"),
+        "RESET ALL without changes notified"
+    );
+    notified("ALTER SYSTEM SET enable_refresh_every_mvs = true");
+    assert!(
+        !notified("ALTER SYSTEM RESET ALL"),
+        "RESET ALL of only system-only vars notified"
+    );
+}
+
 /// The values of `label` across the series of the `family` metric.
 fn label_values(registry: &MetricsRegistry, family: &str, label: &str) -> BTreeSet<String> {
     registry
@@ -8288,4 +9154,395 @@ fn test_cluster_labeled_metrics_are_removed_at_zero_replicas() {
             "peek after scaling back up recorded no {family} series"
         );
     }
+}
+
+/// With `--unsafe-pinned-plans-dir`, indexes and materialized views run their
+/// pinned plans after a restart, even when the optimizer would now plan them
+/// differently. Here the difference is an index on `t1` created after the
+/// items, which replanning at boot picks up.
+///
+/// Within one build, items are only replanned at boot when the optimizer
+/// features differ from their cached plans', so the restart changes
+/// `persist_fast_path_limit`, which affects no index or materialized view
+/// plan. The `control` view, whose pin is made unreadable, checks that the
+/// restart replanned: otherwise the pinned items would keep their plans
+/// regardless. It is also the only fallback to a fresh plan.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_dir() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path());
+    let join = "SELECT t1.a FROM t1 JOIN t2 ON t1.a = t2.a";
+    let global_id = |client: &mut postgres::Client, name: &str| -> String {
+        client
+            .query_one(
+                "SELECT g.global_id
+                 FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+                 WHERE o.name = $1",
+                &[&name],
+            )
+            .unwrap()
+            .get(0)
+    };
+    let explain = |client: &mut postgres::Client, item: &str| -> String {
+        client
+            .query_one(&format!("EXPLAIN PHYSICAL PLAN FOR {item}"), &[])
+            .unwrap()
+            .get(0)
+    };
+    let pin_file = |id: &str| pins_dir.path().join(format!("{id}.json"));
+    let fallbacks = |server: &test_util::TestServerWithRuntime| {
+        test_util::get_counter_value(
+            server.metrics_registry(),
+            "mz_pinned_plan_fallbacks_total",
+            &[],
+        )
+    };
+
+    let (mv, idx, control) = {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for statement in [
+            "CREATE TABLE t1 (a int)",
+            "CREATE TABLE t2 (a int)",
+            "INSERT INTO t1 VALUES (1), (2)",
+            "INSERT INTO t2 VALUES (2)",
+            &format!("CREATE MATERIALIZED VIEW mv AS {join}"),
+            &format!("CREATE MATERIALIZED VIEW control AS {join}"),
+            &format!("CREATE VIEW v AS {join}"),
+            "CREATE INDEX idx ON v (a)",
+            "CREATE MATERIALIZED VIEW builtin_mv AS SELECT count(*) FROM mz_tables",
+            "CREATE MATERIALIZED VIEW builtin_relation_mv AS SELECT name FROM mz_timezone_names",
+            "CREATE MATERIALIZED VIEW unstable_mv AS \
+             SELECT mz_catalog.has_role(NULL::oid, 1::oid, 'USAGE')",
+            "CREATE INDEX t1_a ON t1 (a)",
+        ] {
+            client.batch_execute(statement).unwrap();
+        }
+        let mv = global_id(&mut client, "mv");
+        let idx = global_id(&mut client, "idx");
+        let control = global_id(&mut client, "control");
+        assert!(pin_file(&mv).exists(), "creating {mv} pinned it");
+        assert!(pin_file(&idx).exists(), "creating {idx} pinned it");
+        // Refused pins do not count as fallbacks, which the assertion below
+        // checks.
+        for (name, refusal) in [
+            ("builtin_mv", "reads a builtin collection"),
+            ("builtin_relation_mv", "depends on a builtin relation"),
+            ("unstable_mv", "depends on an unstable builtin"),
+        ] {
+            let id = global_id(&mut client, name);
+            assert!(!pin_file(&id).exists(), "{name} ({id}) {refusal}");
+        }
+        for (create, name, drop) in [
+            (
+                "CREATE MATERIALIZED VIEW dropped_mv AS SELECT a FROM t1",
+                "dropped_mv",
+                "DROP MATERIALIZED VIEW dropped_mv",
+            ),
+            (
+                "CREATE INDEX dropped_idx ON t2 (a)",
+                "dropped_idx",
+                "DROP INDEX dropped_idx",
+            ),
+        ] {
+            client.batch_execute(create).unwrap();
+            let id = global_id(&mut client, name);
+            assert!(pin_file(&id).exists(), "creating {name} ({id}) pinned it");
+            client.batch_execute(drop).unwrap();
+            assert!(
+                !pin_file(&id).exists(),
+                "dropping {name} ({id}) removed its pin"
+            );
+        }
+        assert_eq!(fallbacks(&server), 0);
+        std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
+        (mv, idx, control)
+    };
+
+    let server = harness
+        .with_system_parameter_default("persist_fast_path_limit".into(), "26".into())
+        .start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    let plan = explain(&mut client, "MATERIALIZED VIEW control");
+    assert!(
+        plan.contains("t1_a"),
+        "the restart replanned the control, which now uses the newer index:\n{plan}"
+    );
+    assert_eq!(fallbacks(&server), 1, "only the control fell back");
+    let t1_a = global_id(&mut client, "t1_a");
+    let repinned: PinnedDataflow =
+        serde_json::from_slice(&std::fs::read(pin_file(&control)).unwrap())
+            .expect("the control's unreadable pin was replaced by a loadable one");
+    assert!(
+        repinned
+            .sink_exports
+            .contains_key(&control.parse().unwrap())
+            && repinned.index_imports.contains_key(&t1_a.parse().unwrap()),
+        "the control's pin is its fresh plan, which reads t1_a"
+    );
+    for item in ["MATERIALIZED VIEW mv", "INDEX idx"] {
+        let plan = explain(&mut client, item);
+        assert!(
+            !plan.contains("t1_a"),
+            "{item} kept its pinned plan, which predates the index:\n{plan}"
+        );
+    }
+    // The catalog's plans above could disagree with what compute runs, so
+    // check the dependencies compute reports too. A replanned item would
+    // depend on `t1_a`, as the control does.
+    let tables = BTreeSet::from([global_id(&mut client, "t1"), global_id(&mut client, "t2")]);
+    let mut compute_dependencies = |id: &str| -> BTreeSet<String> {
+        Retry::default()
+            .retry(|_state| {
+                let dependencies: BTreeSet<String> = client
+                    .query(
+                        "SELECT dependency_id FROM mz_internal.mz_compute_dependencies \
+                         WHERE object_id = $1",
+                        &[&id],
+                    )
+                    .map_err(|_| ())?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                if dependencies.is_empty() {
+                    Err(())
+                } else {
+                    Ok(dependencies)
+                }
+            })
+            .expect("compute reports the dependencies")
+    };
+    assert!(
+        compute_dependencies(&control).contains(&t1_a),
+        "the replanned control reads t1_a in compute"
+    );
+    for id in [&mv, &idx] {
+        assert_eq!(
+            compute_dependencies(id),
+            tables,
+            "{id} runs its pinned plan in compute"
+        );
+    }
+    client.batch_execute("INSERT INTO t2 VALUES (1)").unwrap();
+    for (relation, id) in [("mv", &mv), ("v", &idx)] {
+        let rows: Vec<i32> = client
+            .query(&format!("SELECT a FROM {relation} ORDER BY a"), &[])
+            .unwrap()
+            .iter()
+            .map(|row| row.get(0))
+            .collect();
+        assert_eq!(
+            rows,
+            [1, 2],
+            "{relation} ({id}) runs its pinned plan, including on new input"
+        );
+    }
+}
+
+/// A read-only deployment counts a stored plan it cannot load but leaves the
+/// file alone, so the leader it becomes, which restarts with a fresh counter,
+/// counts the failure too.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_read_only() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path())
+        .with_deploy_generation(1);
+    let unreadable = "not a pinned plan";
+
+    let leader = harness.clone().start_blocking();
+    let mut client = leader.connect(postgres::NoTls).unwrap();
+    for statement in [
+        "CREATE TABLE t (a int)",
+        "CREATE MATERIALIZED VIEW mv AS SELECT a FROM t",
+    ] {
+        client.batch_execute(statement).unwrap();
+    }
+    let id: String = client
+        .query_one(
+            "SELECT g.global_id
+             FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+             WHERE o.name = 'mv'",
+            &[],
+        )
+        .unwrap()
+        .get(0);
+    let pin_file = pins_dir.path().join(format!("{id}.json"));
+    std::fs::write(&pin_file, unreadable).unwrap();
+
+    let follower = harness.with_deploy_generation(2).start_blocking();
+    Retry::default()
+        .max_duration(Duration::from_secs(60))
+        .retry(|_state| {
+            let fallbacks = test_util::get_counter_value(
+                follower.metrics_registry(),
+                "mz_pinned_plan_fallbacks_total",
+                &[],
+            );
+            if fallbacks == 1 {
+                Ok(())
+            } else {
+                Err(fallbacks)
+            }
+        })
+        .expect("the read-only deployment counted the unreadable pin");
+    assert_eq!(
+        std::fs::read_to_string(&pin_file).unwrap(),
+        unreadable,
+        "the read-only deployment left the pin for the leader"
+    );
+}
+
+/// After `APPLY REPLACEMENT`, an index on the materialized view keeps its
+/// pinned plan, which reads the view's id from before the apply, and serves the
+/// replacement's output, including on new input.
+///
+/// A freshly planned index reads the replacement's id instead, so the id tells
+/// the two plans apart. A plan cached from before the apply also reads the old
+/// id, so the restart forces a cache miss as `test_pinned_plans_dir` does. The
+/// `control` index, on a second view with its own applied replacement and
+/// with its pin made unreadable, checks both.
+#[mz_ore::test]
+#[cfg_attr(miri, ignore)] // too slow
+#[allow(clippy::disallowed_methods)]
+fn test_pinned_plans_survive_apply_replacement() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let pins_dir = tempfile::tempdir().unwrap();
+    let harness = test_util::TestHarness::default()
+        .unsafe_mode()
+        .data_directory(data_dir.path())
+        .with_pinned_plans_dir(pins_dir.path())
+        .with_system_parameter_default(
+            "enable_replacement_materialized_views".into(),
+            "true".into(),
+        );
+    // The item's ids, oldest first.
+    let global_ids = |client: &mut postgres::Client, name: &str| -> Vec<String> {
+        let mut ids: Vec<String> = client
+            .query(
+                "SELECT g.global_id
+                 FROM mz_internal.mz_object_global_ids g JOIN mz_objects o ON g.id = o.id
+                 WHERE o.name = $1",
+                &[&name],
+            )
+            .unwrap()
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        ids.sort_by_key(|id| id[1..].parse::<u64>().unwrap());
+        ids
+    };
+    let pin_file = |id: &str| pins_dir.path().join(format!("{id}.json"));
+    let rows = |client: &mut postgres::Client| -> Vec<(i32, i32)> {
+        client
+            .query("SELECT a, b FROM tgt ORDER BY a", &[])
+            .unwrap()
+            .iter()
+            .map(|row| (row.get(0), row.get(1)))
+            .collect()
+    };
+
+    let (old, index, control, control_new) = {
+        let server = harness.clone().start_blocking();
+        let mut client = server.connect(postgres::NoTls).unwrap();
+        for statement in [
+            "CREATE TABLE t (a int, b int)",
+            "INSERT INTO t VALUES (1, 1)",
+            "CREATE MATERIALIZED VIEW tgt AS SELECT a, b FROM t",
+            "CREATE INDEX tgt_i ON tgt (a)",
+            "CREATE MATERIALIZED VIEW control_tgt AS SELECT a, b FROM t",
+            "CREATE INDEX control ON control_tgt (a)",
+            "CREATE REPLACEMENT MATERIALIZED VIEW r FOR tgt AS SELECT a, b + 1 AS b FROM t",
+            "CREATE REPLACEMENT MATERIALIZED VIEW control_r FOR control_tgt \
+             AS SELECT a, b + 1 AS b FROM t",
+            "ALTER MATERIALIZED VIEW control_tgt APPLY REPLACEMENT control_r",
+        ] {
+            client.batch_execute(statement).unwrap();
+        }
+        let [old] = <[String; 1]>::try_from(global_ids(&mut client, "tgt")).unwrap();
+        client
+            .batch_execute("ALTER MATERIALIZED VIEW tgt APPLY REPLACEMENT r")
+            .unwrap();
+        assert_eq!(rows(&mut client), [(1, 2)]);
+        let [_, new] = <[String; 2]>::try_from(global_ids(&mut client, "tgt")).unwrap();
+        let [index] = <[String; 1]>::try_from(global_ids(&mut client, "tgt_i")).unwrap();
+        let [control] = <[String; 1]>::try_from(global_ids(&mut client, "control")).unwrap();
+        let [_, control_new] =
+            <[String; 2]>::try_from(global_ids(&mut client, "control_tgt")).unwrap();
+        for (name, id) in [("tgt", &new), ("tgt_i", &index)] {
+            assert!(
+                pin_file(id).exists(),
+                "{name} ({id}) keeps its pin through the apply"
+            );
+        }
+        std::fs::write(pin_file(&control), "not a pinned plan").unwrap();
+        (old, index, control, control_new)
+    };
+
+    let server = harness
+        .with_system_parameter_default("persist_fast_path_limit".into(), "26".into())
+        .start_blocking();
+    let mut client = server.connect(postgres::NoTls).unwrap();
+    assert_eq!(
+        test_util::get_counter_value(
+            server.metrics_registry(),
+            "mz_pinned_plan_fallbacks_total",
+            &[],
+        ),
+        1,
+        "only the control fell back"
+    );
+    let mut compute_dependencies = |id: &str| -> Vec<String> {
+        Retry::default()
+            .retry(|_state| {
+                let dependencies: Vec<String> = client
+                    .query(
+                        "SELECT dependency_id FROM mz_internal.mz_compute_dependencies \
+                         WHERE object_id = $1",
+                        &[&id],
+                    )
+                    .map_err(|_| ())?
+                    .iter()
+                    .map(|row| row.get(0))
+                    .collect();
+                if dependencies.is_empty() {
+                    Err(())
+                } else {
+                    Ok(dependencies)
+                }
+            })
+            .expect("compute reports the dependencies")
+    };
+    assert_eq!(
+        compute_dependencies(&control),
+        [control_new],
+        "the restart replanned the control, which reads the replacement's id"
+    );
+    assert_eq!(
+        compute_dependencies(&index),
+        [old],
+        "tgt_i runs its pinned plan, which reads the id from before the apply"
+    );
+    let plan: String = client
+        .query_one("EXPLAIN SELECT a, b FROM tgt", &[])
+        .unwrap()
+        .get(0);
+    assert!(plan.contains("tgt_i"), "the index serves the read:\n{plan}");
+    client.batch_execute("INSERT INTO t VALUES (2, 2)").unwrap();
+    assert_eq!(
+        rows(&mut client),
+        [(1, 2), (2, 3)],
+        "the pinned index serves the replacement's output, including on new input"
+    );
 }

@@ -14,6 +14,7 @@ use std::sync::LazyLock;
 use std::time::Duration;
 
 use mz_adapter_types::compaction::CompactionWindow;
+use mz_catalog_protos::objects::CatalogItemType;
 use mz_pgrepr::oid;
 use mz_repr::adt::mz_acl_item::MzAclItem;
 use mz_repr::namespaces::MZ_INTERNAL_SCHEMA;
@@ -32,8 +33,10 @@ use mz_storage_client::healthcheck::{
 };
 use mz_storage_client::statistics::{MZ_SINK_STATISTICS_RAW_DESC, MZ_SOURCE_STATISTICS_RAW_DESC};
 
+use crate::durable::WEBHOOK_HOST_NAME_KEY;
 use crate::memory::objects::DataSourceDesc;
 
+use super::builtin::gid_mapping_object_type;
 use super::{
     ANALYTICS_SELECT, BuiltinConnection, BuiltinIndex, BuiltinMaterializedView, BuiltinSource,
     BuiltinTable, BuiltinView, Cardinality, LinkProperties, MONITOR_REDACTED_SELECT,
@@ -41,6 +44,8 @@ use super::{
     SUPPORT_SELECT,
 };
 
+// TODO(SQL-932): every builtin relation but `mz_catalog_state` and the audit
+// log should stop reading this source and read `mz_catalog_state` instead.
 pub static MZ_CATALOG_RAW: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
     name: "mz_catalog_raw",
     schema: MZ_INTERNAL_SCHEMA,
@@ -53,6 +58,226 @@ pub static MZ_CATALOG_RAW: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSou
     access: vec![],
     ontology: None,
 });
+
+/// Every catalog record but the audit log, with its kind as a column.
+///
+/// The audit log is append-only, so a relation reading `mz_catalog_raw` decodes
+/// the whole audit log at hydration. To optimize on hydration time,
+/// catalog relations read this copy instead and filter on `kind`.
+pub static MZ_CATALOG_STATE: LazyLock<BuiltinMaterializedView> =
+    LazyLock::new(|| BuiltinMaterializedView {
+        name: "mz_catalog_state",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::MV_MZ_CATALOG_STATE_OID,
+        desc: RelationDesc::builder()
+            .with_column("kind", SqlScalarType::String.nullable(false))
+            .with_column("data", SqlScalarType::Jsonb.nullable(false))
+            .finish(),
+        column_comments: BTreeMap::new(),
+        sql: "
+IN CLUSTER mz_catalog_server
+WITH (ASSERT NOT NULL kind) AS
+SELECT data->>'kind' AS kind, data
+FROM mz_internal.mz_catalog_raw
+WHERE data->>'kind' <> 'AuditLog'",
+        is_retained_metrics_object: false,
+        access: vec![],
+        ontology: None,
+    });
+/// Every catalog item that has an `Item` record: user items, including temporary ones, and
+/// runtime-alterable builtins such as `mz_internal.mz_analytics`.
+/// This is an intermediate layer, intended to be used by
+/// downstream builtin item relations (e.g. mz_sources). Without it,
+/// they would need to parse DDL statements of all items in the durable catalog
+/// then filter down to their specific object type.
+///
+/// A temporary item has its owning session in `ephemeral_owner_session`, and its
+/// `schema_id` is the placeholder `u0`.
+///
+/// A `create_sql` that fails to decode errors this relation and every reader. Once SQL-795
+/// is implemented, per-row errors can be raised in readers through `mz_unsafe.mz_error_if_null`.
+pub static MZ_CATALOG_ITEMS: LazyLock<BuiltinMaterializedView> =
+    LazyLock::new(|| BuiltinMaterializedView {
+        name: "mz_catalog_items",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::MV_MZ_CATALOG_ITEMS_OID,
+        desc: RelationDesc::builder()
+            .with_column("id", SqlScalarType::String.nullable(false))
+            .with_column("global_id", SqlScalarType::String.nullable(false))
+            .with_column("oid", SqlScalarType::Oid.nullable(false))
+            .with_column("schema_id", SqlScalarType::String.nullable(false))
+            .with_column("name", SqlScalarType::String.nullable(false))
+            .with_column("owner_id", SqlScalarType::String.nullable(false))
+            .with_column(
+                "privileges",
+                SqlScalarType::Array(Box::new(SqlScalarType::MzAclItem)).nullable(false),
+            )
+            .with_column(
+                "ephemeral_owner_session",
+                SqlScalarType::Uuid.nullable(true),
+            )
+            .with_column("type", SqlScalarType::String.nullable(false))
+            .with_column("create_sql", SqlScalarType::String.nullable(false))
+            .with_column("redacted_create_sql", SqlScalarType::String.nullable(false))
+            .with_column("details", SqlScalarType::Jsonb.nullable(false))
+            .finish(),
+        column_comments: BTreeMap::new(),
+        sql: "
+IN CLUSTER mz_catalog_server
+WITH (
+    ASSERT NOT NULL id,
+    ASSERT NOT NULL global_id,
+    ASSERT NOT NULL oid,
+    ASSERT NOT NULL schema_id,
+    ASSERT NOT NULL name,
+    ASSERT NOT NULL owner_id,
+    ASSERT NOT NULL privileges,
+    ASSERT NOT NULL type,
+    ASSERT NOT NULL create_sql,
+    ASSERT NOT NULL redacted_create_sql,
+    ASSERT NOT NULL details
+) AS
+WITH
+    items AS (
+        SELECT
+            mz_internal.parse_catalog_id(data->'key'->'gid') AS id,
+            mz_internal.parse_catalog_id(data->'value'->'global_id') AS global_id,
+            (data->'value'->>'oid')::oid AS oid,
+            mz_internal.parse_catalog_id(data->'value'->'schema_id') AS schema_id,
+            data->'value'->>'name' AS name,
+            mz_internal.parse_catalog_id(data->'value'->'owner_id') AS owner_id,
+            mz_internal.parse_catalog_privileges(data->'value'->'privileges') AS privileges,
+            (data->'value'->>'ephemeral_owner_session')::uuid AS ephemeral_owner_session,
+            data->'value'->'definition'->'V1'->>'create_sql' AS create_sql
+        FROM mz_internal.mz_catalog_state
+        WHERE kind = 'Item'
+    ),
+    decoded AS (
+        SELECT
+            items.*,
+            mz_internal.parse_catalog_create_sql(create_sql) AS details
+        FROM items
+    )
+SELECT
+    id,
+    global_id,
+    oid,
+    schema_id,
+    name,
+    owner_id,
+    privileges,
+    ephemeral_owner_session,
+    details->>'type' AS type,
+    create_sql,
+    mz_internal.redact_sql(create_sql) AS redacted_create_sql,
+    details
+FROM decoded",
+        is_retained_metrics_object: false,
+        access: vec![],
+        ontology: None,
+    });
+
+/// `mz_catalog_items` without the statement text such that the index holds
+/// no DDL text.
+pub static MZ_CATALOG_ITEM_METADATA: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_catalog_item_metadata",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::VIEW_MZ_CATALOG_ITEM_METADATA_OID,
+    desc: RelationDesc::builder()
+        .with_column("id", SqlScalarType::String.nullable(false))
+        .with_column("global_id", SqlScalarType::String.nullable(false))
+        .with_column("oid", SqlScalarType::Oid.nullable(false))
+        .with_column("schema_id", SqlScalarType::String.nullable(false))
+        .with_column("name", SqlScalarType::String.nullable(false))
+        .with_column("owner_id", SqlScalarType::String.nullable(false))
+        .with_column(
+            "privileges",
+            SqlScalarType::Array(Box::new(SqlScalarType::MzAclItem)).nullable(false),
+        )
+        .with_column(
+            "ephemeral_owner_session",
+            SqlScalarType::Uuid.nullable(true),
+        )
+        .with_column("type", SqlScalarType::String.nullable(false))
+        .with_column("details", SqlScalarType::Jsonb.nullable(true))
+        .finish(),
+    column_comments: BTreeMap::new(),
+    sql: "
+SELECT
+    id,
+    global_id,
+    oid,
+    schema_id,
+    name,
+    owner_id,
+    privileges,
+    ephemeral_owner_session,
+    type,
+    details - 'definition' AS details
+FROM mz_internal.mz_catalog_items",
+    access: vec![],
+    ontology: None,
+});
+
+pub const MZ_CATALOG_ITEM_METADATA_IND: BuiltinIndex = BuiltinIndex {
+    name: "mz_catalog_item_metadata_ind",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::INDEX_MZ_CATALOG_ITEM_METADATA_IND_OID,
+    sql: "IN CLUSTER mz_catalog_server
+ON mz_internal.mz_catalog_item_metadata (id)",
+    is_retained_metrics_object: false,
+};
+
+/// The catalog ids of builtin objects.
+///
+/// Builtin objects' ids come from their `GidMapping` records in the catalog.
+pub static MZ_BUILTIN_OBJECT_MAPPINGS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_builtin_object_mappings",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::VIEW_MZ_BUILTIN_OBJECT_MAPPINGS_OID,
+    desc: RelationDesc::builder()
+        .with_column("schema_name", SqlScalarType::String.nullable(false))
+        .with_column("name", SqlScalarType::String.nullable(false))
+        .with_column("object_type", SqlScalarType::String.nullable(false))
+        .with_column("id", SqlScalarType::String.nullable(false))
+        .with_column("global_id", SqlScalarType::String.nullable(false))
+        .finish(),
+    column_comments: BTreeMap::new(),
+    // Although these values should never be nullable, JSONB lookup
+    // types are inferred as nullable. Thus we coalesce to infer as
+    // non-nullable.
+    //
+    // We exclude runtime-alterable builtins to avoid duplicate entries when
+    // unioning this view with item records in the durable catalog.
+    sql: Box::leak(
+        format!(
+            "
+SELECT
+    COALESCE(data->'key'->>'schema_name', '') AS schema_name,
+    COALESCE(data->'key'->>'object_name', '') AS name,
+    COALESCE(data->'key'->>'object_type', '') AS object_type,
+    COALESCE('s' || (data->'value'->>'catalog_id'), '') AS id,
+    COALESCE('s' || (data->'value'->>'global_id'), '') AS global_id
+FROM mz_internal.mz_catalog_state
+WHERE
+    kind = 'GidMapping' AND
+    data->'value'->>'fingerprint' <> '{RUNTIME_ALTERABLE_FINGERPRINT_SENTINEL}'"
+        )
+        .into_boxed_str(),
+    ),
+    access: vec![],
+    ontology: None,
+});
+
+pub const MZ_BUILTIN_OBJECT_MAPPINGS_IND: BuiltinIndex = BuiltinIndex {
+    name: "mz_builtin_object_mappings_ind",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::INDEX_MZ_BUILTIN_OBJECT_MAPPINGS_IND_OID,
+    sql: "IN CLUSTER mz_catalog_server
+ON mz_internal.mz_builtin_object_mappings (schema_name, name)",
+    is_retained_metrics_object: false,
+};
+
 pub static MZ_POSTGRES_SOURCES: LazyLock<BuiltinMaterializedView> = LazyLock::new(|| {
     BuiltinMaterializedView {
         name: "mz_postgres_sources",
@@ -681,12 +906,162 @@ WHERE data->>'kind' = 'NetworkPolicy'",
     }
 });
 
+pub static MZ_QUERY_POLICIES: LazyLock<BuiltinMaterializedView> =
+    LazyLock::new(|| BuiltinMaterializedView {
+        name: "mz_query_policies",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::MV_MZ_QUERY_POLICIES_OID,
+        desc: RelationDesc::builder()
+            .with_column("id", SqlScalarType::String.nullable(false))
+            .with_column("name", SqlScalarType::String.nullable(false))
+            .with_column("mode", SqlScalarType::String.nullable(false))
+            .with_column("owner_id", SqlScalarType::String.nullable(false))
+            .with_column(
+                "privileges",
+                SqlScalarType::Array(Box::new(SqlScalarType::MzAclItem)).nullable(false),
+            )
+            .with_column("oid", SqlScalarType::Oid.nullable(false))
+            .with_key(vec![0])
+            .with_key(vec![5])
+            .finish(),
+        column_comments: BTreeMap::from_iter([
+            ("id", "The ID of the query policy."),
+            ("name", "The name of the query policy."),
+            (
+                "mode",
+                "Whether matching rules warn or enforce rejection: `warn` or `enforce`.",
+            ),
+            (
+                "owner_id",
+                "The role ID of the policy owner. Corresponds to `mz_catalog.mz_roles.id`.",
+            ),
+            (
+                "privileges",
+                "The privileges belonging to the query policy.",
+            ),
+            ("oid", "A PostgreSQL-compatible OID for the query policy."),
+        ]),
+        sql: "
+IN CLUSTER mz_catalog_server
+WITH (
+    ASSERT NOT NULL id,
+    ASSERT NOT NULL name,
+    ASSERT NOT NULL mode,
+    ASSERT NOT NULL owner_id,
+    ASSERT NOT NULL privileges,
+    ASSERT NOT NULL oid
+) AS
+SELECT
+    mz_internal.parse_catalog_id(data->'key'->'id') AS id,
+    data->'value'->>'name' AS name,
+    data->'value'->>'mode' AS mode,
+    mz_internal.parse_catalog_id(data->'value'->'owner_id') AS owner_id,
+    mz_internal.parse_catalog_privileges(data->'value'->'privileges') AS privileges,
+    (data->'value'->>'oid')::oid AS oid
+FROM mz_internal.mz_catalog_raw
+WHERE data->>'kind' = 'QueryPolicy'",
+        is_retained_metrics_object: false,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    });
+
+pub static MZ_QUERY_POLICY_RULES: LazyLock<BuiltinMaterializedView> = LazyLock::new(|| {
+    BuiltinMaterializedView {
+        name: "mz_query_policy_rules",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::MV_MZ_QUERY_POLICY_RULES_OID,
+        desc: RelationDesc::builder()
+            .with_column("policy_id", SqlScalarType::String.nullable(false))
+            .with_column("name", SqlScalarType::String.nullable(false))
+            .with_column("action", SqlScalarType::String.nullable(false))
+            .with_column("metric", SqlScalarType::String.nullable(false))
+            .with_column("value", SqlScalarType::String.nullable(false))
+            .with_key(vec![0, 1])
+            .finish(),
+        column_comments: BTreeMap::from_iter([
+            (
+                "policy_id",
+                "The policy containing this rule. Corresponds to `mz_internal.mz_query_policies.id`.",
+            ),
+            ("name", "The name of the rule within its policy."),
+            ("action", "The rule action: `reject`."),
+            ("metric", "The inspected metric: `query_plan_includes`."),
+            (
+                "value",
+                "The prohibited plan feature: `temporary_dataflow` or `storage_read`.",
+            ),
+        ]),
+        sql: "
+IN CLUSTER mz_catalog_server
+WITH (
+    ASSERT NOT NULL policy_id,
+    ASSERT NOT NULL name,
+    ASSERT NOT NULL action,
+    ASSERT NOT NULL metric,
+    ASSERT NOT NULL value
+) AS
+SELECT
+    mz_internal.parse_catalog_id(data->'key'->'id') AS policy_id,
+    rule->>'name' AS name,
+    'reject'::text AS action,
+    'query_plan_includes'::text AS metric,
+    rule->>'value' AS value
+FROM mz_internal.mz_catalog_raw,
+    jsonb_array_elements(data->'value'->'rules') AS rule
+WHERE data->>'kind' = 'QueryPolicy'",
+        is_retained_metrics_object: false,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    }
+});
+
+pub static MZ_QUERY_POLICY_ATTACHMENTS: LazyLock<BuiltinMaterializedView> =
+    LazyLock::new(|| BuiltinMaterializedView {
+        name: "mz_query_policy_attachments",
+        schema: MZ_INTERNAL_SCHEMA,
+        oid: oid::MV_MZ_QUERY_POLICY_ATTACHMENTS_OID,
+        desc: RelationDesc::builder()
+            .with_column("policy_id", SqlScalarType::String.nullable(false))
+            .with_column("object_type", SqlScalarType::String.nullable(false))
+            .with_column("object_id", SqlScalarType::String.nullable(false))
+            .with_key(vec![1, 2])
+            .finish(),
+        column_comments: BTreeMap::from_iter([
+            (
+                "policy_id",
+                "The attached policy. Corresponds to `mz_internal.mz_query_policies.id`.",
+            ),
+            ("object_type", "The attachment target type: `cluster`."),
+            (
+                "object_id",
+                "The attached cluster. Corresponds to `mz_catalog.mz_clusters.id`.",
+            ),
+        ]),
+        sql: "
+IN CLUSTER mz_catalog_server
+WITH (
+    ASSERT NOT NULL policy_id,
+    ASSERT NOT NULL object_type,
+    ASSERT NOT NULL object_id
+) AS
+SELECT
+    mz_internal.parse_catalog_id(data->'value'->'config'->'query_policy') AS policy_id,
+    'cluster'::text AS object_type,
+    mz_internal.parse_catalog_id(data->'key'->'id') AS object_id
+FROM mz_internal.mz_catalog_raw
+WHERE data->>'kind' = 'Cluster'
+    AND data->'value'->'config'->'query_policy' IS NOT NULL",
+        is_retained_metrics_object: false,
+        access: vec![PUBLIC_SELECT],
+        ontology: None,
+    });
+
 /// PostgreSQL-specific metadata about types that doesn't make sense to expose
-/// in the `mz_types` table as part of our public, stable API.
-pub static MZ_TYPE_PG_METADATA: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+/// in `mz_types` as part of our public, stable API.
+pub static MZ_TYPE_PG_METADATA: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_type_pg_metadata",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::TABLE_MZ_TYPE_PG_METADATA_OID,
+    oid: oid::VIEW_MZ_TYPE_PG_METADATA_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .with_column("typinput", SqlScalarType::Oid.nullable(false))
@@ -699,21 +1074,38 @@ pub static MZ_TYPE_PG_METADATA: LazyLock<BuiltinTable> = LazyLock::new(|| Builti
         .with_column("typlen", SqlScalarType::Int16.nullable(true))
         .finish(),
     column_comments: BTreeMap::new(),
-    is_retained_metrics_object: false,
+    sql: Box::leak(
+        format!(
+            "
+SELECT m.id, t.typinput, t.typreceive, t.typsend, t.typlen
+FROM mz_internal.mz_builtin_types t
+JOIN mz_internal.mz_builtin_object_mappings m
+    ON m.schema_name = t.schema_name AND m.name = t.name AND m.object_type = {object_type}
+WHERE t.typinput IS NOT NULL AND t.typreceive IS NOT NULL AND t.typsend IS NOT NULL",
+            object_type = gid_mapping_object_type(CatalogItemType::Type),
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: None,
 });
-pub static MZ_AGGREGATES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_AGGREGATES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_aggregates",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::TABLE_MZ_AGGREGATES_OID,
+    oid: oid::VIEW_MZ_AGGREGATES_OID,
     desc: RelationDesc::builder()
         .with_column("oid", SqlScalarType::Oid.nullable(false))
         .with_column("agg_kind", SqlScalarType::String.nullable(false))
         .with_column("agg_num_direct_args", SqlScalarType::Int16.nullable(false))
+        .with_key(vec![0])
         .finish(),
     column_comments: BTreeMap::new(),
-    is_retained_metrics_object: false,
+    // TODO(database-issues#1064): Support ordered-set aggregate functions,
+    // which have an agg_kind of 'o' and direct arguments.
+    sql: "
+SELECT oid, 'n' AS agg_kind, 0::int2 AS agg_num_direct_args
+FROM mz_internal.mz_builtin_functions
+WHERE kind = 'aggregate'",
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "aggregate",
@@ -1127,13 +1519,6 @@ WHERE
 /// so this table is locked down with `access: vec![]` (same pattern as
 /// `mz_catalog_raw`): builtin MVs read it at bootstrap, but direct user
 /// `SELECT` is denied.
-///
-/// Unlike `mz_cluster_replica_sizes`, this table includes rows for sizes
-/// flagged `disabled` — `CatalogState::cluster_replica_size_has_disk`
-/// indexed the in-memory map without checking `disabled`, so a managed
-/// cluster pinned to a disabled size still resolved its `disk` column from
-/// the size's real `swap_enabled` / `disk_limit`. Including disabled sizes
-/// here preserves that behavior.
 pub static MZ_CLUSTER_REPLICA_SIZE_INTERNAL: LazyLock<BuiltinTable> = LazyLock::new(|| {
     BuiltinTable {
         name: "mz_cluster_replica_size_internal",
@@ -1496,27 +1881,31 @@ pub static MZ_STATEMENT_EXECUTION_HISTORY_REDACTED: LazyLock<BuiltinView> = Lazy
         .with_column("result_size", SqlScalarType::Int64.nullable(true))
         .with_column("rows_returned", SqlScalarType::Int64.nullable(true))
         .with_column("execution_strategy", SqlScalarType::String.nullable(true))
+        .with_column("throttled_count", SqlScalarType::UInt64.nullable(true))
         .finish(),
     column_comments: BTreeMap::new(),
     sql: "
 SELECT id, prepared_statement_id, sample_rate, cluster_id, application_name,
 cluster_name, database_name, search_path, transaction_isolation, execution_timestamp, transaction_id,
 transient_index_id, mz_version, began_at, finished_at, finished_status,
-result_size, rows_returned, execution_strategy
+result_size, rows_returned, execution_strategy, throttled_count
 FROM mz_internal.mz_statement_execution_history",
     access: vec![SUPPORT_SELECT, ANALYTICS_SELECT, MONITOR_REDACTED_SELECT, MONITOR_SELECT],
     ontology: None,
 }
 });
 
-pub static MZ_PREPARED_STATEMENT_HISTORY: LazyLock<BuiltinSource> =
-    LazyLock::new(|| BuiltinSource {
+pub static MZ_PREPARED_STATEMENT_HISTORY: LazyLock<BuiltinSource> = LazyLock::new(|| {
+    BuiltinSource {
         name: "mz_prepared_statement_history",
         schema: MZ_INTERNAL_SCHEMA,
         oid: oid::SOURCE_MZ_PREPARED_STATEMENT_HISTORY_OID,
         data_source: IntrospectionType::PreparedStatementHistory.into(),
         desc: MZ_PREPARED_STATEMENT_HISTORY_DESC.clone(),
-        column_comments: BTreeMap::new(),
+        column_comments: BTreeMap::from_iter([(
+            "throttled_count",
+            "No longer written. `NULL` for prepared statements logged by this version or later, older rows keep the count recorded when they were logged. Throttled executions are counted in `mz_internal.mz_statement_execution_history.throttled_count`.",
+        )]),
         is_retained_metrics_object: false,
         access: vec![
             SUPPORT_SELECT,
@@ -1525,7 +1914,8 @@ pub static MZ_PREPARED_STATEMENT_HISTORY: LazyLock<BuiltinSource> =
             MONITOR_SELECT,
         ],
         ontology: None,
-    });
+    }
+});
 
 pub static MZ_SQL_TEXT: LazyLock<BuiltinSource> = LazyLock::new(|| BuiltinSource {
     name: "mz_sql_text",
@@ -1700,7 +2090,8 @@ SELECT mseh.id AS execution_id, sample_rate, cluster_id, application_name, clust
 transaction_isolation, execution_timestamp, transient_index_id, params, mz_version, began_at, finished_at, finished_status,
 error_message, result_size, rows_returned, execution_strategy, transaction_id,
 mpsh.id AS prepared_statement_id, sql_hash, mpsh.name AS prepared_statement_name,
-mpsh.session_id, prepared_at, statement_type, throttled_count,
+mpsh.session_id, prepared_at, statement_type,
+COALESCE(mseh.throttled_count, mpsh.throttled_count, 0::uint8) AS throttled_count,
 connected_at, initial_application_name, authenticated_user
 FROM mz_internal.mz_statement_execution_history mseh,
      mz_internal.mz_prepared_statement_history mpsh,
@@ -2194,15 +2585,29 @@ pub static MZ_SOURCE_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinV
     -- source-global events ('<source>' is the sentinel for replica_id NULL)
     -- and 'paused' events. A per-replica 'paused' is only written when the
     -- replica is dropped, so it is a terminal drop marker, not a stale report.
-    latest_per_replica_events AS
+    --
+    -- The pick carries only key columns and the join fetches error and details
+    -- for the picked rows, since every TopK level stores the rows it carries.
+    latest_per_replica_status AS
     (
         SELECT DISTINCT ON (source_id, replica_id)
-            occurred_at, source_id, replica_id, status, error, details
+            source_id, replica_id, occurred_at, status
         FROM uniform_status_history
         WHERE replica_id = '<source>'
             OR replica_id IN (SELECT id FROM mz_catalog.mz_cluster_replicas)
             OR status = 'paused'
+        -- NOTE: Sized for about a day of restart loop (3 rows every ~5 s per
+        -- replica), since `partially_truncate_status_history` trims only at
+        -- startup. Past the hint each update rereads group size / 4096 rows.
+        -- Smaller hints, like the advice view's for healthy histories, reread more.
+        OPTIONS (DISTINCT ON INPUT GROUP SIZE = 65535)
         ORDER BY source_id, replica_id, occurred_at DESC
+    ),
+    latest_per_replica_events AS
+    (
+        SELECT occurred_at, source_id, replica_id, status, error, details
+        FROM latest_per_replica_status
+        JOIN uniform_status_history USING (source_id, replica_id, occurred_at, status)
     ),
     -- We have a precedence list that determines the overall status in case
     -- there is differing per-replica (including source-global) statuses. If
@@ -2219,6 +2624,7 @@ pub static MZ_SOURCE_STATUSES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinV
             error,
             details
         FROM latest_per_replica_events
+        OPTIONS (DISTINCT ON INPUT GROUP SIZE = 255)
         ORDER BY source_id, CASE status
                     WHEN 'dropped' THEN 1
                     WHEN 'running' THEN 2
@@ -2476,15 +2882,29 @@ uniform_status_history AS
 -- sink-global events ('<sink>' is the sentinel for replica_id NULL)
 -- and 'paused' events. A per-replica 'paused' is only written when the
 -- replica is dropped, so it is a terminal drop marker, not a stale report.
-latest_per_replica_events AS
+--
+-- The pick carries only key columns and the join fetches error and details
+-- for the picked rows, since every TopK level stores the rows it carries.
+latest_per_replica_status AS
 (
     SELECT DISTINCT ON (sink_id, replica_id)
-        occurred_at, sink_id, replica_id, status, error, details
+        sink_id, replica_id, occurred_at, status
     FROM uniform_status_history
     WHERE replica_id = '<sink>'
         OR replica_id IN (SELECT id FROM mz_catalog.mz_cluster_replicas)
         OR status = 'paused'
+    -- NOTE: Sized for about a day of restart loop (3 rows every ~5 s per
+    -- replica), since `partially_truncate_status_history` trims only at
+    -- startup. Past the hint each update rereads group size / 4096 rows.
+    -- Smaller hints, like the advice view's for healthy histories, reread more.
+    OPTIONS (DISTINCT ON INPUT GROUP SIZE = 65535)
     ORDER BY sink_id, replica_id, occurred_at DESC
+),
+latest_per_replica_events AS
+(
+    SELECT occurred_at, sink_id, replica_id, status, error, details
+    FROM latest_per_replica_status
+    JOIN uniform_status_history USING (sink_id, replica_id, occurred_at, status)
 ),
 -- We have a precedence list that determines the overall status in case
 -- there is differing per-replica (including sink-global) statuses. If
@@ -2501,6 +2921,7 @@ latest_events AS
         error,
         details
     FROM latest_per_replica_events
+    OPTIONS (DISTINCT ON INPUT GROUP SIZE = 255)
     ORDER BY sink_id, CASE status
                 WHEN 'dropped' THEN 1
                 WHEN 'running' THEN 2
@@ -3567,6 +3988,7 @@ SELECT
         WHEN obj ? 'Cluster'          THEN mz_internal.parse_catalog_id(obj->'Cluster')
         WHEN obj ? 'ClusterReplica'   THEN mz_internal.parse_catalog_id(obj->'ClusterReplica'->'replica_id')
         WHEN obj ? 'NetworkPolicy'    THEN mz_internal.parse_catalog_id(obj->'NetworkPolicy')
+        WHEN obj ? 'QueryPolicy'      THEN mz_internal.parse_catalog_id(obj->'QueryPolicy')
     END                                                              AS id,
     CASE
         WHEN obj ? 'Table'            THEN 'table'
@@ -3585,6 +4007,7 @@ SELECT
         WHEN obj ? 'Cluster'          THEN 'cluster'
         WHEN obj ? 'ClusterReplica'   THEN 'cluster-replica'
         WHEN obj ? 'NetworkPolicy'    THEN 'network-policy'
+        WHEN obj ? 'QueryPolicy'      THEN 'query-policy'
     END                                                              AS object_type,
     (sub->'ColumnPos')::int4                                          AS object_sub_id,
     comment
@@ -3683,10 +4106,10 @@ FROM refs",
         }),
     });
 
-pub static MZ_WEBHOOKS_SOURCES: LazyLock<BuiltinTable> = LazyLock::new(|| BuiltinTable {
+pub static MZ_WEBHOOKS_SOURCES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
     name: "mz_webhook_sources",
     schema: MZ_INTERNAL_SCHEMA,
-    oid: oid::TABLE_MZ_WEBHOOK_SOURCES_OID,
+    oid: oid::VIEW_MZ_WEBHOOK_SOURCES_OID,
     desc: RelationDesc::builder()
         .with_column("id", SqlScalarType::String.nullable(false))
         .with_column("name", SqlScalarType::String.nullable(false))
@@ -3703,7 +4126,27 @@ pub static MZ_WEBHOOKS_SOURCES: LazyLock<BuiltinTable> = LazyLock::new(|| Builti
             "The URL which can be used to send events to the source.",
         ),
     ]),
-    is_retained_metrics_object: false,
+    sql: Box::leak(
+        format!(
+            "
+SELECT
+    s.id,
+    s.name,
+    mz_internal.mz_webhook_url(
+        COALESCE(h.data->'value'->>'value', ''),
+        d.name,
+        sc.name,
+        s.name
+    ) AS url
+FROM mz_catalog.mz_sources AS s
+JOIN mz_catalog.mz_schemas AS sc ON sc.id = s.schema_id
+JOIN mz_catalog.mz_databases AS d ON d.id = sc.database_id
+JOIN mz_internal.mz_catalog_state AS h
+    ON h.kind = 'Setting' AND h.data->'key'->>'name' = '{WEBHOOK_HOST_NAME_KEY}'
+WHERE s.type = 'webhook'"
+        )
+        .into_boxed_str(),
+    ),
     access: vec![PUBLIC_SELECT],
     ontology: Some(Ontology {
         entity_name: "webhook_source",
@@ -5113,10 +5556,7 @@ pub const PG_ATTRIBUTE_ALL_DATABASES_IND: BuiltinIndex = BuiltinIndex {
     schema: MZ_INTERNAL_SCHEMA,
     oid: oid::INDEX_PG_ATTRIBUTE_ALL_DATABASES_IND_OID,
     sql: "IN CLUSTER mz_catalog_server
-ON mz_internal.pg_attribute_all_databases (
-    attrelid, attname, atttypid, attlen, attnum, atttypmod, attnotnull, atthasdef, attidentity,
-    attgenerated, attisdropped, attcollation, database_name, pg_type_database_name
-)",
+ON mz_internal.pg_attribute_all_databases (attrelid)",
     is_retained_metrics_object: false,
 };
 
@@ -6762,6 +7202,65 @@ WHERE op.privilege_type = 'SELECT'
     ontology: None,
 });
 
+/// A SQL `CASE` mapping a column to its JSON Schema type and comment, given the
+/// aliases of its `mz_columns` row and `mz_comments` row. Shared by
+/// `mz_mcp_data_product_details` and `mz_mcp_data_product_reads`, so the agent
+/// and `/api/mcp` routes report the same column types.
+fn mcp_column_json_schema_sql(col: &str, comment: &str) -> String {
+    format!(
+        "
+            CASE
+                WHEN {col}.type IN (
+                    'uint2', 'uint4','uint8', 'int', 'integer', 'smallint',
+                    'double', 'double precision', 'bigint', 'float',
+                    'numeric', 'real'
+                ) THEN jsonb_build_object(
+                    'type', 'number',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type = 'boolean' THEN jsonb_build_object(
+                    'type', 'boolean',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type = 'bytea' THEN jsonb_build_object(
+                    'type', 'string',
+                    'description', {comment}.comment,
+                    'contentEncoding', 'base64',
+                    'contentMediaType', 'application/octet-stream'
+                )
+                WHEN {col}.type = 'date' THEN jsonb_build_object(
+                    'type', 'string',
+                    'format', 'date',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type = 'time' THEN jsonb_build_object(
+                    'type', 'string',
+                    'format', 'time',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type ilike 'timestamp%' THEN jsonb_build_object(
+                    'type', 'string',
+                    'format', 'date-time',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type = 'jsonb' THEN jsonb_build_object(
+                    'type', 'object',
+                    'description', {comment}.comment
+                )
+                WHEN {col}.type = 'uuid' THEN jsonb_build_object(
+                    'type', 'string',
+                    'format', 'uuid',
+                    'description', {comment}.comment
+                )
+                ELSE jsonb_build_object(
+                    'type', 'string',
+                    'description', {comment}.comment
+                )
+            END
+"
+    )
+}
+
 /// Full data product details with JSON Schema for MCP agents.
 ///
 /// Extends `mz_mcp_data_products` with column types, index keys (when
@@ -6770,7 +7269,8 @@ WHERE op.privilege_type = 'SELECT'
 /// views and indexed views; non-indexed regular views are excluded to
 /// avoid triggering full recompute on query. Comments are optional
 /// enrichment.
-pub static MZ_MCP_DATA_PRODUCT_DETAILS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+pub static MZ_MCP_DATA_PRODUCT_DETAILS: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
     name: "mz_mcp_data_product_details",
     schema: MZ_INTERNAL_SCHEMA,
     oid: oid::VIEW_MZ_MCP_DATA_PRODUCT_DETAILS_OID,
@@ -6806,10 +7306,10 @@ pub static MZ_MCP_DATA_PRODUCT_DETAILS: LazyLock<BuiltinView> = LazyLock::new(||
         ),
         (
             "hydration",
-            "Readiness summary as a JSON object with `hydrated` (bool), `replica_count` (int), and `hydrated_replica_count` (int). `hydrated` is true only when the cluster has at least one replica and the dataflow is hydrated on every replica. Reads against a non-hydrated data product block until the dataflow catches up (they never return partial data). Check this before reading: if `hydrated` is false and `replica_count > 0`, wait and retry; if `replica_count` is 0, the cluster has no replicas and that needs operator action, not a retry.",
+            "Readiness summary as a JSON object with `hydrated` (bool), `replica_count` (int), and `hydrated_replica_count` (int). `hydrated` is true only when the cluster has at least one replica and the dataflow is hydrated on every replica. Reads against a non-hydrated data product block until the dataflow catches up (they never return partial data). Check this before reading: if `hydrated` is false and `replica_count > 0`, wait and retry; if `replica_count` is 0, the cluster has no replicas and that needs operator action, not a retry. A null `cluster` means your role lacks USAGE on that cluster, and only materialized views appear that way, since a view is listed only with an index on a cluster you can use. A read of such a row runs on another cluster and returns the materialized view's stored results, so `hydration` then reports the materialized view's own cluster, the one that keeps those results current.",
         ),
     ]),
-    sql: r#"
+    sql: Box::leak([r#"
 WITH details_raw AS (
     SELECT
         '"' || op.database || '"."' || op.schema || '"."' || op.name || '"' AS object_name,
@@ -6820,54 +7320,9 @@ WITH details_raw AS (
         'indexedColumns', jsonb_agg(distinct ccol.name) FILTER (WHERE ccol.position = ic.on_position),
         'properties', jsonb_strip_nulls(jsonb_object_agg(
             ccol.name,
-            CASE
-                WHEN ccol.type IN (
-                    'uint2', 'uint4','uint8', 'int', 'integer', 'smallint',
-                    'double', 'double precision', 'bigint', 'float',
-                    'numeric', 'real'
-                ) THEN jsonb_build_object(
-                    'type', 'number',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type = 'boolean' THEN jsonb_build_object(
-                    'type', 'boolean',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type = 'bytea' THEN jsonb_build_object(
-                    'type', 'string',
-                    'description', cts_col.comment,
-                    'contentEncoding', 'base64',
-                    'contentMediaType', 'application/octet-stream'
-                )
-                WHEN ccol.type = 'date' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'date',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type = 'time' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'time',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type ilike 'timestamp%%' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'date-time',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type = 'jsonb' THEN jsonb_build_object(
-                    'type', 'object',
-                    'description', cts_col.comment
-                )
-                WHEN ccol.type = 'uuid' THEN jsonb_build_object(
-                    'type', 'string',
-                    'format', 'uuid',
-                    'description', cts_col.comment
-                )
-                ELSE jsonb_build_object(
-                    'type', 'string',
-                    'description', cts_col.comment
-                )
-            END
+"#,
+        mcp_column_json_schema_sql("ccol", "cts_col").as_str(),
+        r#"
         ))
     ), '{"type": "object", "properties": {}}'::jsonb) AS schema
 FROM mz_internal.mz_show_my_object_privileges op
@@ -6890,15 +7345,14 @@ WHERE op.privilege_type = 'SELECT'
   AND s.name NOT IN ('mz_catalog', 'mz_internal', 'pg_catalog', 'information_schema', 'mz_introspection')
 GROUP BY 1, 2, 3
 ),
--- Pick the right (object_id, cluster_id) for hydration: the index's id +
--- cluster when an index exists (its arrangement is what the data product
--- reads from), otherwise the materialized view's own id + cluster.
-hydration_meta AS (
-    SELECT DISTINCT
+hydration_candidates AS (
+    SELECT
         '"' || db.name || '"."' || s.name || '"."' || o.name || '"' AS object_name,
         COALESCE(c_idx.name, c_obj.name) AS cluster,
-        COALESCE(i.id, o.id) AS hydration_object_id,
-        COALESCE(i.cluster_id, o.cluster_id) AS cluster_id
+        o.id AS object_id,
+        o.cluster_id AS object_cluster_id,
+        i.id AS index_id,
+        i.cluster_id AS index_cluster_id
     FROM mz_objects o
     JOIN mz_schemas s ON s.id = o.schema_id
     JOIN mz_databases db ON db.id = s.database_id
@@ -6907,6 +7361,28 @@ hydration_meta AS (
     LEFT JOIN mz_clusters c_obj ON c_obj.id = o.cluster_id
     WHERE (o.type = 'materialized-view' OR (o.type = 'view' AND i.id IS NOT NULL))
       AND s.name NOT IN ('mz_catalog', 'mz_internal', 'pg_catalog', 'information_schema', 'mz_introspection')
+),
+-- Hydration follows the index when the role can use its cluster, otherwise the
+-- view's own cluster, which keeps the persisted output a fallback read uses
+-- fresh (DEX-71). Visibility is an EXISTS over the filtered candidates, since a
+-- LEFT JOIN kept the optimizer from filtering mz_objects before the join.
+hydration_meta AS (
+    SELECT DISTINCT
+        object_name,
+        cluster,
+        CASE WHEN visible THEN COALESCE(index_id, object_id) ELSE object_id END
+            AS hydration_object_id,
+        CASE WHEN visible THEN COALESCE(index_cluster_id, object_cluster_id) ELSE object_cluster_id END
+            AS cluster_id
+    FROM (
+        SELECT
+            c.*,
+            EXISTS (
+                SELECT 1 FROM mz_internal.mz_show_my_cluster_privileges cp
+                WHERE cp.name = c.cluster AND cp.privilege_type = 'USAGE'
+            ) AS visible
+        FROM hydration_candidates c
+    )
 ),
 -- Dedupe by replica before counting: an MV with multiple indexes on the
 -- same cluster has multiple rows in `hydration_meta`, and joining each
@@ -6937,9 +7413,7 @@ hydration AS (
 SELECT
     d.object_name,
     -- Null the advertised cluster unless the role has USAGE on it (DEX-66),
-    -- matching mz_mcp_data_products. Hydration below still joins on the real
-    -- d.cluster, so readiness is reported accurately even when the name is
-    -- hidden.
+    -- matching mz_mcp_data_products.
     CASE WHEN EXISTS (
         SELECT 1 FROM mz_internal.mz_show_my_cluster_privileges cp
         WHERE cp.name = d.cluster AND cp.privilege_type = 'USAGE'
@@ -6956,9 +7430,231 @@ FROM details_raw d
 LEFT JOIN hydration h
     ON h.object_name = d.object_name
    AND h.cluster IS NOT DISTINCT FROM d.cluster
-"#,
+"#].concat().into_boxed_str()),
     access: vec![PUBLIC_SELECT],
     ontology: None,
+}
+});
+
+/// One row per MCP data product, with the single place the server picks to
+/// read it from. Used by the `/api/mcp` route's `list_data_products` and
+/// `get_data_product_details` tools.
+pub static MZ_MCP_DATA_PRODUCT_READS: LazyLock<BuiltinView> = LazyLock::new(|| {
+    BuiltinView {
+    name: "mz_mcp_data_product_reads",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::VIEW_MZ_MCP_DATA_PRODUCT_READS_OID,
+    desc: RelationDesc::builder()
+        .with_column("object_name", SqlScalarType::String.nullable(false))
+        .with_column("object_type", SqlScalarType::String.nullable(false))
+        .with_column("description", SqlScalarType::String.nullable(true))
+        .with_column("columns", SqlScalarType::Jsonb.nullable(false))
+        .with_column("cluster", SqlScalarType::String.nullable(true))
+        .with_column("uses_index", SqlScalarType::Bool.nullable(false))
+        .with_column("index_keys", SqlScalarType::Jsonb.nullable(false))
+        .with_column("hydration", SqlScalarType::Jsonb.nullable(false))
+        .with_column("faster_read_available", SqlScalarType::Bool.nullable(false))
+        .finish(),
+    column_comments: BTreeMap::from_iter([
+        (
+            "object_name",
+            "Fully qualified object name (database.schema.name).",
+        ),
+        ("object_type", "`materialized-view` or `view`."),
+        (
+            "description",
+            "Object comment, otherwise the comment of an index on `cluster`.",
+        ),
+        (
+            "columns",
+            "Each column's JSON Schema type and comment, keyed by column name.",
+        ),
+        (
+            "cluster",
+            "Cluster to read the object on, one you can use with an index on the object. Null when the read uses a materialized view's stored results: run it on any cluster. A hydrated read is picked first, and at equal readiness an index is picked over stored results.",
+        ),
+        (
+            "uses_index",
+            "Whether a read on `cluster` is served from an index.",
+        ),
+        (
+            "index_keys",
+            "Keys of the indexes on `cluster`, as a JSON array with one array of key columns per index. An expression key part shows as its SQL text. Empty when `uses_index` is false.",
+        ),
+        (
+            "hydration",
+            "Readiness of the read as a JSON object with `hydrated` (bool), `replica_count` (int), and `hydrated_replica_count` (int). It describes the indexes on `cluster`, or, when `cluster` is null, the materialized view's own cluster, which keeps the stored results current. `hydrated` is true only when that cluster has at least one replica and every replica is hydrated. A read that is not hydrated blocks until it is. If `replica_count` is 0, the read cannot make progress until a replica is added.",
+        ),
+        (
+            "faster_read_available",
+            "True when the read does not use an index, but an index on the object exists on a cluster your role cannot use.",
+        ),
+    ]),
+    // The object set and privilege checks match `mz_mcp_data_products`. A view
+    // is readable only through an index on a cluster the role can use, since a
+    // read anywhere else recomputes it. A materialized view also reads its
+    // stored results from any cluster.
+    sql: Box::leak([r#"
+WITH products AS (
+    SELECT DISTINCT
+        '"' || op.database || '"."' || op.schema || '"."' || op.name || '"' AS object_name,
+        o.id AS object_id,
+        o.type AS object_type,
+        o.cluster_id AS object_cluster_id
+    FROM mz_internal.mz_show_my_object_privileges op
+    JOIN mz_objects o ON op.name = o.name AND op.object_type = o.type
+    JOIN mz_schemas s ON s.name = op.schema AND s.id = o.schema_id
+    JOIN mz_databases d ON d.name = op.database AND d.id = s.database_id
+    WHERE op.privilege_type = 'SELECT'
+      AND o.type IN ('materialized-view', 'view')
+      AND s.name NOT IN ('mz_catalog', 'mz_internal', 'pg_catalog', 'information_schema', 'mz_introspection')
+),
+indexes AS (
+    SELECT
+        p.object_id,
+        i.id AS index_id,
+        i.cluster_id,
+        EXISTS (
+            SELECT 1 FROM mz_internal.mz_show_my_cluster_privileges cp
+            WHERE cp.name = c.name AND cp.privilege_type = 'USAGE'
+        ) AS usable
+    FROM products p
+    JOIN mz_indexes i ON i.on_id = p.object_id
+    JOIN mz_clusters c ON c.id = i.cluster_id
+),
+-- Each place a read can run, keyed by (object_id, uses_index, cluster_id),
+-- with the dataflows the read waits on there.
+read_dataflows AS (
+    SELECT object_id, true AS uses_index, cluster_id, index_id AS dataflow_id
+    FROM indexes
+    WHERE usable
+    UNION ALL
+    SELECT object_id, false, object_cluster_id, object_id
+    FROM products
+    WHERE object_type = 'materialized-view'
+),
+read_replicas AS (
+    SELECT
+        rd.object_id,
+        rd.uses_index,
+        rd.cluster_id,
+        r.id AS replica_id,
+        bool_and(COALESCE(h.hydrated, false)) AS hydrated
+    FROM read_dataflows rd
+    JOIN mz_cluster_replicas r ON r.cluster_id = rd.cluster_id
+    LEFT JOIN mz_internal.mz_hydration_statuses h
+        ON h.object_id = rd.dataflow_id AND h.replica_id = r.id
+    GROUP BY 1, 2, 3, 4
+),
+reads AS (
+    SELECT
+        rd.object_id,
+        rd.uses_index,
+        rd.cluster_id,
+        COUNT(rr.replica_id)::int AS replica_count,
+        COUNT(rr.replica_id) FILTER (WHERE rr.hydrated)::int AS hydrated_replica_count,
+        COUNT(rr.replica_id) > 0 AND COALESCE(bool_and(rr.hydrated), false) AS hydrated
+    FROM (SELECT DISTINCT object_id, uses_index, cluster_id FROM read_dataflows) rd
+    LEFT JOIN read_replicas rr
+        ON rr.object_id = rd.object_id
+       AND rr.uses_index = rd.uses_index
+       AND rr.cluster_id = rd.cluster_id
+    GROUP BY 1, 2, 3
+),
+-- A hydrated read beats one that would block, and at equal readiness an index
+-- beats a materialized view's stored results. An index on a cluster with no
+-- replicas never makes progress, so it comes last. Ties break by cluster name.
+picked AS (
+    SELECT DISTINCT ON (r.object_id)
+        r.object_id,
+        r.uses_index,
+        r.cluster_id,
+        CASE WHEN r.uses_index THEN c.name END AS cluster,
+        r.replica_count,
+        r.hydrated_replica_count,
+        r.hydrated
+    FROM reads r
+    JOIN mz_clusters c ON c.id = r.cluster_id
+    ORDER BY
+        r.object_id,
+        CASE
+            WHEN r.uses_index AND r.hydrated THEN 1
+            WHEN NOT r.uses_index AND r.hydrated THEN 2
+            WHEN r.uses_index AND r.replica_count > 0 THEN 3
+            WHEN NOT r.uses_index THEN 4
+            ELSE 5
+        END,
+        c.name
+),
+-- The distinct keys of the usable indexes on each cluster, each in key order.
+-- An expression key part shows as its SQL text.
+index_keys AS (
+    SELECT object_id, cluster_id, jsonb_agg(index_key ORDER BY index_key::text) AS index_keys
+    FROM (
+        SELECT DISTINCT
+            i.object_id,
+            i.cluster_id,
+            jsonb_agg(COALESCE(col.name, ic.on_expression) ORDER BY ic.index_position) AS index_key
+        FROM indexes i
+        JOIN mz_index_columns ic ON ic.index_id = i.index_id
+        LEFT JOIN mz_columns col ON col.id = i.object_id AND col.position = ic.on_position
+        WHERE i.usable
+        GROUP BY i.object_id, i.cluster_id, i.index_id
+    )
+    GROUP BY 1, 2
+),
+index_comments AS (
+    SELECT i.object_id, i.cluster_id, min(cm.comment) AS comment
+    FROM indexes i
+    JOIN mz_internal.mz_comments cm
+        ON cm.id = i.index_id AND cm.object_type = 'index' AND cm.object_sub_id IS NULL
+    WHERE i.usable
+    GROUP BY 1, 2
+),
+columns AS (
+    SELECT
+        p.object_id,
+        jsonb_strip_nulls(jsonb_object_agg(
+            col.name,
+"#,
+        mcp_column_json_schema_sql("col", "cm").as_str(),
+        r#"
+        )) AS columns
+    FROM products p
+    JOIN mz_columns col ON col.id = p.object_id
+    LEFT JOIN mz_internal.mz_comments cm
+        ON cm.id = p.object_id AND cm.object_type = p.object_type AND cm.object_sub_id = col.position
+    GROUP BY 1
+)
+SELECT
+    p.object_name,
+    p.object_type,
+    COALESCE(oc.comment, ixc.comment) AS description,
+    COALESCE(cols.columns, '{}'::jsonb) AS columns,
+    pk.cluster,
+    pk.uses_index,
+    COALESCE(ixk.index_keys, '[]'::jsonb) AS index_keys,
+    jsonb_build_object(
+        'hydrated', pk.hydrated,
+        'replica_count', pk.replica_count,
+        'hydrated_replica_count', pk.hydrated_replica_count
+    ) AS hydration,
+    NOT pk.uses_index AND EXISTS (
+        SELECT 1 FROM indexes i WHERE i.object_id = p.object_id AND NOT i.usable
+    ) AS faster_read_available
+FROM products p
+JOIN picked pk ON pk.object_id = p.object_id
+LEFT JOIN mz_internal.mz_comments oc
+    ON oc.id = p.object_id AND oc.object_type = p.object_type AND oc.object_sub_id IS NULL
+LEFT JOIN columns cols ON cols.object_id = p.object_id
+LEFT JOIN index_keys ixk
+    ON pk.uses_index AND ixk.object_id = pk.object_id AND ixk.cluster_id = pk.cluster_id
+LEFT JOIN index_comments ixc
+    ON pk.uses_index AND ixc.object_id = pk.object_id AND ixc.cluster_id = pk.cluster_id
+"#].concat().into_boxed_str()),
+    access: vec![PUBLIC_SELECT],
+    ontology: None,
+}
 });
 
 pub static MZ_SHOW_ROLE_MEMBERS: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
@@ -7426,7 +8122,23 @@ SELECT grantor, grantee, database, NULL AS schema, name, 'schema' AS object_type
 FROM mz_internal.mz_show_schema_privileges
 UNION ALL
 SELECT grantor, grantee, database, schema, name, object_type, privilege_type
-FROM mz_internal.mz_show_object_privileges"#,
+FROM mz_internal.mz_show_object_privileges
+UNION ALL
+SELECT
+    grantor.name,
+    CASE privileges.grantee WHEN 'p' THEN 'PUBLIC' ELSE grantee.name END,
+    NULL AS database,
+    NULL AS schema,
+    privileges.name,
+    'query policy' AS object_type,
+    privileges.privilege_type
+FROM
+    (SELECT mz_internal.mz_aclexplode(privileges).*, name
+    FROM mz_internal.mz_query_policies
+    WHERE id NOT LIKE 's%') AS privileges
+LEFT JOIN mz_catalog.mz_roles grantor ON privileges.grantor = grantor.id
+LEFT JOIN mz_catalog.mz_roles grantee ON privileges.grantee = grantee.id
+WHERE privileges.grantee NOT LIKE 's%'"#,
     access: vec![PUBLIC_SELECT],
     ontology: None,
 });
@@ -7617,6 +8329,33 @@ WHERE
 AND
     policy.id NOT LIKE 'g%'
 GROUP BY policy.name, comments.comment;",
+    access: vec![PUBLIC_SELECT],
+    ontology: None,
+});
+
+pub static MZ_SHOW_QUERY_POLICIES: LazyLock<BuiltinView> = LazyLock::new(|| BuiltinView {
+    name: "mz_show_query_policies",
+    schema: MZ_INTERNAL_SCHEMA,
+    oid: oid::VIEW_MZ_SHOW_QUERY_POLICIES_OID,
+    desc: RelationDesc::builder()
+        .with_column("name", SqlScalarType::String.nullable(false))
+        .with_column("mode", SqlScalarType::String.nullable(false))
+        .with_column("rules", SqlScalarType::String.nullable(true))
+        .with_column("comment", SqlScalarType::String.nullable(false))
+        .finish(),
+    column_comments: BTreeMap::new(),
+    sql: "
+SELECT policy.name, policy.mode,
+    pg_catalog.string_agg(rule.name, ',' ORDER BY rule.name) AS rules,
+    COALESCE(comments.comment, '') AS comment
+FROM mz_internal.mz_query_policies AS policy
+LEFT JOIN mz_internal.mz_query_policy_rules AS rule ON policy.id = rule.policy_id
+LEFT JOIN mz_internal.mz_comments AS comments
+    ON policy.id = comments.id
+    AND comments.object_type = 'query-policy'
+    AND comments.object_sub_id IS NULL
+WHERE policy.id NOT LIKE 's%'
+GROUP BY policy.name, policy.mode, comments.comment",
     access: vec![PUBLIC_SELECT],
     ontology: None,
 });

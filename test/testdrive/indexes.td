@@ -148,8 +148,9 @@ named_idx               data_view   <VARIABLE_OUTPUT>   {a,b}    ""
 
 > SET CLUSTER TO quickstart
 
-> DROP INDEX data_view_primary_idx
+# A later index on a relation reads from the earlier one, so drop newest first.
 > DROP INDEX named_idx
+> DROP INDEX data_view_primary_idx
 
 # Indexes with specified columns can be automatically named
 > CREATE INDEX ON data_view(a)
@@ -176,8 +177,8 @@ data_view_b_a_idx       data_view   <VARIABLE_OUTPUT>   {b,a}        ""
 data_view_expr_a_idx    data_view   <VARIABLE_OUTPUT>   "{b - a,a}"  ""
 > SET CLUSTER TO quickstart
 
-> DROP INDEX data_view_b_a_idx
 > DROP INDEX data_view_expr_a_idx
+> DROP INDEX data_view_b_a_idx
 
 # Indexes can be both explicitly named and explicitly structured
 > CREATE INDEX named_idx ON data_view (b - a, a)
@@ -297,6 +298,8 @@ mz_arrangement_batcher_records_raw_s2_primary_idx           mz_arrangement_batch
 mz_arrangement_batcher_size_raw_s2_primary_idx              mz_arrangement_batcher_size_raw              mz_catalog_server    {operator_id,worker_id}                     ""
 mz_cluster_deployment_lineage_ind                           mz_cluster_deployment_lineage                mz_catalog_server    {cluster_id}                                ""
 mz_cluster_reconfigurations_ind                             mz_cluster_reconfigurations                  mz_catalog_server    {cluster_id}                                ""
+mz_builtin_object_mappings_ind                              mz_builtin_object_mappings                   mz_catalog_server    {schema_name,name}                          ""
+mz_catalog_item_metadata_ind                                mz_catalog_item_metadata                     mz_catalog_server    {id}                                        ""
 mz_cluster_auto_scaling_strategies_ind                      mz_cluster_auto_scaling_strategies           mz_catalog_server    {cluster_id}                                ""
 mz_cluster_replica_frontiers_ind                            mz_cluster_replica_frontiers                 mz_catalog_server    {object_id}                                 ""
 mz_cluster_replica_history_ind                              mz_cluster_replica_history                   mz_catalog_server    {dropped_at}                                ""
@@ -334,6 +337,7 @@ mz_dataflow_channels_per_worker_s2_primary_idx              mz_dataflow_channels
 mz_dataflow_operator_reachability_raw_s2_primary_idx        mz_dataflow_operator_reachability_raw        mz_catalog_server    {id,worker_id,source,port,update_type,time} ""
 mz_dataflow_operators_per_worker_s2_primary_idx             mz_dataflow_operators_per_worker             mz_catalog_server    {id,worker_id}                              ""
 mz_frontiers_ind                                            mz_frontiers                                 mz_catalog_server    {object_id}                                 ""
+mz_functions_ind                                            mz_functions                                 mz_catalog_server    {oid}                                       ""
 mz_hydration_statuses_ind                                   mz_hydration_statuses                        mz_catalog_server    {object_id,replica_id}                      ""
 mz_indexes_ind                                              mz_indexes                                   mz_catalog_server    {id}                                        ""
 mz_kafka_sources_ind                                        mz_kafka_sources                             mz_catalog_server    {id}                                        ""
@@ -353,6 +357,7 @@ mz_object_lifetimes_ind                                     mz_object_lifetimes 
 mz_object_transitive_dependencies_ind                       mz_object_transitive_dependencies            mz_catalog_server    {object_id}                                 ""
 mz_objects_ind                                              mz_objects                                   mz_catalog_server    {schema_id}                                 ""
 mz_notices_ind                                              mz_notices                                   mz_catalog_server    {id}                                        ""
+mz_operators_ind                                            mz_operators                                 mz_catalog_server    {oid}                                       ""
 mz_peek_durations_histogram_raw_s2_primary_idx              mz_peek_durations_histogram_raw              mz_catalog_server    {worker_id,type,duration_ns}                ""
 mz_recent_activity_log_thinned_ind                          mz_recent_activity_log_thinned               mz_catalog_server    {sql_hash}                                  ""
 mz_recent_storage_usage_ind                                 mz_recent_storage_usage                      mz_catalog_server    {object_id}                                 ""
@@ -393,7 +398,7 @@ mz_views_ind                                                mz_views            
 mz_wallclock_global_lag_recent_history_ind                  mz_wallclock_global_lag_recent_history       mz_catalog_server    {object_id}                                 ""
 mz_webhook_sources_ind                                      mz_webhook_sources                           mz_catalog_server    {id}                                        ""
 pg_attrdef_all_databases_ind                                pg_attrdef_all_databases                     mz_catalog_server    {oid,adrelid,adnum,adbin,adsrc}             ""
-pg_attribute_all_databases_ind                              pg_attribute_all_databases                   mz_catalog_server    {attrelid,attname,atttypid,attlen,attnum,atttypmod,attnotnull,atthasdef,attidentity,attgenerated,attisdropped,attcollation,database_name,pg_type_database_name}    ""
+pg_attribute_all_databases_ind                              pg_attribute_all_databases                   mz_catalog_server    {attrelid}                                  ""
 pg_authid_core_ind                                          pg_authid_core                               mz_catalog_server    {rolname}                                   ""
 pg_class_all_databases_ind                                  pg_class_all_databases                       mz_catalog_server    {relname}                                   ""
 pg_description_all_databases_ind                            pg_description_all_databases                 mz_catalog_server    {objoid,classoid,objsubid,description,oid_database_name,class_database_name}    ""

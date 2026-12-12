@@ -17,7 +17,7 @@ tests:
       of: Deployment
   - equal:
       path: spec.template.spec.containers[0].image
-      value: materialize/orchestratord:v26.47.0
+      value: materialize/orchestratord:v26.54.0
   - equal:
       path: spec.template.spec.containers[0].imagePullPolicy
       value: IfNotPresent
@@ -353,19 +353,6 @@ tests:
       path: spec.template.spec.containers[0].args
       content: "--disable-license-key-checks"
 
-- it: should pass license key intermediate certificates
-  set:
-    operator.args.licenseKeyIntermediateCerts:
-    - cert-a
-    - cert-b
-  asserts:
-  - contains:
-      path: spec.template.spec.containers[0].args
-      content: "--license-key-intermediate-cert=cert-a"
-  - contains:
-      path: spec.template.spec.containers[0].args
-      content: "--license-key-intermediate-cert=cert-b"
-
 - it: should have database network policies disabled by default
   asserts:
   - contains:
@@ -429,3 +416,36 @@ tests:
   - equal:
       path: spec.template.spec.terminationGracePeriodSeconds
       value: 30
+- it: should pass the balancerd readiness probe path
+  set:
+    balancerd.readinessProbePath: /api/livez
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].args
+      content: "--balancerd-readiness-probe-path=/api/livez"
+- it: should not use user namespaces by default
+  asserts:
+  - notExists:
+      path: spec.template.spec.hostUsers
+  - notContains:
+      path: spec.template.spec.containers[0].args
+      content: "--enable-user-namespaces"
+
+- it: should run the operator in a user namespace and pass the flag when enabled
+  set:
+    operator.args.enableUserNamespaces: true
+  asserts:
+  - equal:
+      path: spec.template.spec.hostUsers
+      value: false
+  - contains:
+      path: spec.template.spec.containers[0].args
+      content: "--enable-user-namespaces"
+
+- it: should pass the balancerd termination grace period
+  set:
+    balancerd.terminationGracePeriodSeconds: 900
+  asserts:
+  - contains:
+      path: spec.template.spec.containers[0].args
+      content: "--balancerd-termination-grace-period-seconds=900"

@@ -50,14 +50,21 @@ in `mz-expr` or `mz-repr`.
   `StableRow` / `StableEvalError`, enforced by
   `lir_schema_contains_only_stable_types`.
 
-### Scalar function registry
-Applies when the diff touches `UnaryFunc`, `BinaryFunc`, or `VariadicFunc`
-(`src/expr/src/scalar/func.rs`, `src/expr/src/scalar/func/**`, `#[sqlfunc]`
-bodies).
-- The registry snapshots under `src/compute-types/tests/snapshots/` are
-  regenerated in the same PR. A property change moves `func_registry.json`
-  and the current version's entry in `func_registry_digests.json`, a
-  `#[sqlfunc]` declaration or body change moves `func_registry_source.json`
+### Function registry
+Applies when the diff touches `UnaryFunc`, `BinaryFunc`, `VariadicFunc`,
+`AggregateFunc`, or `TableFunc` (`src/expr/src/scalar/func.rs`,
+`src/expr/src/scalar/func/**`, `#[sqlfunc]` bodies,
+`src/expr/src/relation/func.rs`), an aggregate's reduction type in
+`src/compute-types/src/plan/reduce.rs`, or a SQL-defined builtin function
+body.
+- A changed SQL-defined function body moves
+  `builtin_registry_source.json` only. The PR description states whether pins
+  made before the change must pick it up, which means bumping `LIR_VERSION`
+  and migrating the pins whose `inlined_builtins` list it.
+- The registry snapshots under `src/catalog/tests/snapshots/` are
+  regenerated in the same PR. A property change moves `builtin_registry.json`
+  and the current version's entry in `builtin_registry_digests.json`, a
+  `#[sqlfunc]` declaration or body change moves `builtin_registry_source.json`
   alone, and a change to a hand-written variant's body moves neither.
 - Every new variant with a payload has a `Sample` in
   `src/expr/src/scalar/func/registry.rs`, with a labeled second sample when a
@@ -65,7 +72,7 @@ bodies).
 - A removed function, a changed property, or a `body_fingerprint` change that
   alters results for some input bumps `LIR_VERSION` in
   `src/compute-types/src/plan.rs` if that version has shipped, and leaves the
-  old digest in `func_registry_digests.json` untouched. Additions need no
+  old digest in `builtin_registry_digests.json` untouched. Additions need no
   bump.
 - The PR description names the added, removed, and changed functions and,
   for body changes, states whether results change.
@@ -119,3 +126,26 @@ The PR should do one thing. If it spans multiple CODEOWNERS areas (e.g. sql-pars
 - Use **nit:** for preferences where reasonable people could disagree.
 - If the PR improves overall codebase health and blocking items are addressed, say so.
 - Do NOT make any changes — this is read-only review.
+
+## Posting to GitHub
+
+Only post when the user asks. The findings go out under the user's name, so the
+user curates them, see [AI-assisted review](/doc/developer/guide-changes.md#ai-assisted-review).
+
+- Create a pending review with line comments. The user edits and submits it.
+  Submit only when the user explicitly asks, and ask first whether to approve,
+  comment, or request changes. The user chooses.
+- Rate each finding on two axes: factual accuracy and worth posting. Post only
+  Blocking and Strong-suggestion findings that rate high on both. List the
+  others in the local report with their ratings, so the user can ask for a
+  deeper investigation or check them directly. Leave nits in the local report.
+- Structure each comment as a one-line claim followed by the supporting analysis
+  in a blockquote headed `Agent analysis:`. The user turns the claim into their
+  own position and keeps, trims, or drops the quote.
+- Never write in the user's voice ("I think", "I'd prefer"). The claim states
+  the issue, and the user adds their own stance.
+- Keep the analysis short: the failing input or state, the wrong outcome, and
+  the line that causes it. Add a proposed fix when you have one, as a GitHub
+  suggestion block when it is small.
+- Put one line disclosing AI assistance in the review body.
+- Do not reply to existing review threads on the user's behalf.

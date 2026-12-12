@@ -20,14 +20,15 @@ use mz_repr::strconv;
 use mz_sql_parser::ast::display::AstDisplay;
 use mz_sql_parser::ast::item_refs::collect_item_references;
 use mz_sql_parser::ast::{
-    AstInfo, AvroSchema, ConnectionOption, ConnectionOptionName, CreateConnectionType,
-    CreateSinkConnection, CreateSourceOptionName, CreateSubsourceOptionName, Format,
-    FormatSpecifier, IcebergSinkConfigOptionName, IcebergSinkMode, IndexOptionName,
-    KafkaSinkConfigOptionName, KafkaSourceConfigOptionName, MaterializedViewOptionName,
-    PgConfigOptionName, ProtobufSchema, Raw, RawClusterName, RawItemName, RefreshAtOptionValue,
-    RefreshEveryOptionValue, RefreshOptionValue, SinkEnvelope, SourceEnvelope, SourceErrorPolicy,
-    Statement, TableFromSourceOptionName, TableOptionName, UnresolvedItemName, Value,
-    WithOptionValue,
+    AstInfo, AvroSchema, ColumnOption, ConnectionOption, ConnectionOptionName,
+    CreateConnectionType, CreateSinkConnection, CreateSourceOptionName, CreateSubsourceOptionName,
+    CreateTypeAs, CreateTypeListOptionName, CreateTypeMapOptionName, Expr, Format, FormatSpecifier,
+    IcebergSinkConfigOptionName, IcebergSinkMode, IndexOptionName, KafkaSinkConfigOptionName,
+    KafkaSourceConfigOptionName, MaterializedViewOptionName, PgConfigOptionName,
+    PostgresSinkConfigOptionName, ProtobufSchema, Raw, RawClusterName, RawDataType, RawItemName,
+    RefreshAtOptionValue, RefreshEveryOptionValue, RefreshOptionValue, SinkEnvelope,
+    SourceEnvelope, SourceErrorPolicy, Statement, TableFromSourceOptionName, TableOptionName,
+    UnresolvedItemName, Value, WithOptionValue,
 };
 use prost::Message as _;
 use serde_json::json;
@@ -143,6 +144,52 @@ where
     Ok(())
 }
 
+/// Whether `expr` is a bare `NULL` literal, possibly parenthesized.
+fn is_null_literal<T: AstInfo>(expr: &Expr<T>) -> bool {
+    match expr {
+        Expr::Value(Value::Null) => true,
+        Expr::Nested(inner) => is_null_literal(inner),
+        _ => false,
+    }
+}
+
+/// The item id and type modifiers of a `CREATE TYPE` option.
+fn type_option(
+    value: Option<WithOptionValue<Raw>>,
+    option: &str,
+) -> Result<(String, Vec<i64>), String> {
+    // `plan_create_type` only accepts named types for list elements, map keys and
+    // values, and record fields, so a persisted statement always carries a
+    // `RawDataType::Other` whose name is an item id.
+    match value {
+        Some(WithOptionValue::DataType(RawDataType::Other { name, typ_mod })) => {
+            Ok((item_id(name)?, typ_mod))
+        }
+        _ => Err(format!("{option} is not a named data type")),
+    }
+}
+
+/// Records a type reference as `id_key`, plus `modifiers_key` when the reference
+/// carries type modifiers. Modifiers are rendered as a `bigint list` literal
+/// (`{38,2}`) for the views to cast, and an absent key is how `mz_list_types`
+/// and `mz_map_types` report a reference without modifiers as NULL.
+fn insert_type_reference(
+    info: &mut BTreeMap<&str, serde_json::Value>,
+    id_key: &'static str,
+    modifiers_key: &'static str,
+    (id, modifiers): (String, Vec<i64>),
+) {
+    info.insert(id_key, json!(id));
+    if !modifiers.is_empty() {
+        let modifiers = modifiers
+            .iter()
+            .map(|m| m.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        info.insert(modifiers_key, json!(format!("{{{modifiers}}}")));
+    }
+}
+
 /// Records the `REFRESH` options among `options` as `refresh` in `info`, one entry per option in
 /// statement order.
 fn insert_refresh_strategies<'a, T: AstInfo + 'a>(
@@ -252,7 +299,26 @@ pub fn item_details(a: &str) -> Result<serde_json::Value, String> {
                 stmt.with_options.iter().map(|o| (&o.name, &o.value)),
                 TableOptionName::RetainHistory,
             )?;
-
+            let column_defaults: Vec<serde_json::Value> = stmt
+                .columns
+                .iter()
+                .map(|column| {
+                    // A column may repeat `DEFAULT`, and `plan_create_table` applies the last one.
+                    column
+                        .options
+                        .iter()
+                        .rev()
+                        .find_map(|option| match &option.option {
+                            ColumnOption::Default(expr) => Some(expr),
+                            _ => None,
+                        })
+                        .filter(|expr| !is_null_literal(expr))
+                        .map_or(serde_json::Value::Null, |expr| {
+                            json!(expr.to_ast_string_stable())
+                        })
+                })
+                .collect();
+            info.insert("column_defaults", json!(column_defaults));
             "table"
         }
         CreateTableFromSource(stmt) => {
@@ -497,6 +563,40 @@ pub fn item_details(a: &str) -> Result<serde_json::Value, String> {
                         info.insert("envelope_type", json!(envelope_type));
                     }
                 }
+                CreateSinkConnection::Postgres {
+                    connection,
+                    options,
+                    ..
+                } => {
+                    info.insert("sink_type", json!("postgres"));
+                    info.insert("connection_id", json!(item_id(connection)?));
+
+                    let mut schema = None;
+                    let mut table = None;
+                    for option in options {
+                        match option.name {
+                            PostgresSinkConfigOptionName::Schema => {
+                                schema = option.value.as_ref().and_then(option_string)
+                            }
+                            PostgresSinkConfigOptionName::Table => {
+                                table = option.value.as_ref().and_then(option_string)
+                            }
+                        }
+                    }
+                    // SCHEMA is optional and defaults to `public` at plan time,
+                    // so report that default rather than bailing.
+                    info.insert("schema", json!(schema.unwrap_or_else(|| "public".into())));
+                    info.insert("table", json!(table.ok_or("postgres sink missing TABLE")?));
+
+                    // Rows are written as SQL, so there are no format columns.
+                    if let Some(envelope) = stmt.envelope {
+                        let envelope_type = match envelope {
+                            SinkEnvelope::Upsert => "upsert",
+                            SinkEnvelope::Debezium => "debezium",
+                        };
+                        info.insert("envelope_type", json!(envelope_type));
+                    }
+                }
             }
 
             "sink"
@@ -524,9 +624,49 @@ pub fn item_details(a: &str) -> Result<serde_json::Value, String> {
                 stmt.with_options.iter().map(|o| (&o.name, &o.value)),
                 IndexOptionName::RetainHistory,
             )?;
+            let key_parts: Vec<_> = stmt
+                .key_parts
+                .iter()
+                .flatten()
+                .map(|expr| json!(expr.to_ast_string_simple()))
+                .collect();
+            info.insert("key_parts", json!(key_parts));
             "index"
         }
-        CreateType(_) => "type",
+        CreateType(stmt) => {
+            let (type_kind, category) = match stmt.as_type {
+                CreateTypeAs::List { options } => {
+                    let element = options
+                        .into_iter()
+                        .find(|o| o.name == CreateTypeListOptionName::ElementType)
+                        .and_then(|o| o.value);
+                    let element = type_option(element, "ELEMENT TYPE")?;
+                    insert_type_reference(&mut info, "element_id", "element_modifiers", element);
+                    ("list", "list")
+                }
+                CreateTypeAs::Map { options } => {
+                    let mut key = None;
+                    let mut value = None;
+                    for option in options {
+                        match option.name {
+                            CreateTypeMapOptionName::KeyType => key = option.value,
+                            CreateTypeMapOptionName::ValueType => value = option.value,
+                        }
+                    }
+                    let key = type_option(key, "KEY TYPE")?;
+                    let value = type_option(value, "VALUE TYPE")?;
+                    insert_type_reference(&mut info, "key_id", "key_modifiers", key);
+                    insert_type_reference(&mut info, "value_id", "value_modifiers", value);
+                    ("map", "pseudo")
+                }
+                CreateTypeAs::Record { .. } => ("record", "composite"),
+            };
+            info.insert("type_kind", json!(type_kind));
+            // Mirrors `TypeCategory::from_catalog_type` in `mz_sql` for the three
+            // kinds `CREATE TYPE` can produce.
+            info.insert("category", json!(category));
+            "type"
+        }
         // NOTE: every statement that creates a catalog item needs an arm above. These
         // catalog views run this over every item row before their type filter drops the
         // unwanted rows, so one unclassified `create_sql` takes out `mz_objects`,
@@ -543,6 +683,7 @@ pub fn item_details(a: &str) -> Result<serde_json::Value, String> {
         | CreateCluster(_)
         | CreateClusterReplica(_)
         | CreateNetworkPolicy(_)
+        | CreateQueryPolicy(_)
         | AlterCluster(_)
         | AlterOwner(_)
         | AlterObjectRename(_)
@@ -558,6 +699,7 @@ pub fn item_details(a: &str) -> Result<serde_json::Value, String> {
         | AlterSystemResetAll(_)
         | AlterConnection(_)
         | AlterNetworkPolicy(_)
+        | AlterQueryPolicy(_)
         | AlterRole(_)
         | AlterTableAddColumn(_)
         | AlterMaterializedViewApplyReplacement(_)
@@ -1905,7 +2047,7 @@ mod tests {
                 "index",
             ),
             (
-                "CREATE TYPE \"materialize\".\"public\".\"ty\" AS LIST (ELEMENT TYPE = int4)",
+                "CREATE TYPE \"materialize\".\"public\".\"ty\" AS LIST (ELEMENT TYPE = [s20 AS pg_catalog.int4])",
                 "type",
             ),
             (
@@ -1994,16 +2136,58 @@ mod tests {
         .expect("ok");
         assert_eq!(from_source, json!({ "type": "table", "source_id": "u1" }));
 
-        for sql in [
-            "CREATE TABLE \"materialize\".\"public\".\"t\" (a int4)",
+        let plain = super::item_details("CREATE TABLE \"materialize\".\"public\".\"t\" (a int4)")
+            .expect("ok");
+        assert_eq!(plain, json!({ "type": "table", "column_defaults": [null] }));
+
+        let webhook = super::item_details(
             "CREATE TABLE \"materialize\".\"public\".\"wht\" FROM WEBHOOK BODY FORMAT JSON",
-        ] {
-            assert_eq!(
-                super::item_details(sql).expect("ok"),
-                json!({ "type": "table" }),
-                "for {sql}"
-            );
-        }
+        )
+        .expect("ok");
+        assert_eq!(webhook, json!({ "type": "table" }));
+    }
+
+    #[mz_ore::test]
+    fn item_details_reports_column_defaults() {
+        let sql = r#"CREATE TABLE "materialize"."public"."t" ("a" [s20 AS "pg_catalog"."int4"] DEFAULT 1 + 1, "b" [s46 AS "pg_catalog"."text"] NOT NULL, "c" [s46 AS "pg_catalog"."text"] VERSION ADDED 1)"#;
+        let out = super::item_details(sql).expect("ok");
+        assert_eq!(out["column_defaults"], json!(["1 + 1", null, null]));
+
+        // A bare NULL literal is no default, a cast of one is an expression.
+        let sql = r#"CREATE TABLE "materialize"."public"."t" ("a" [s46 AS "pg_catalog"."text"] DEFAULT NULL, "b" [s46 AS "pg_catalog"."text"] DEFAULT (NULL), "c" [s46 AS "pg_catalog"."text"] DEFAULT NULL::[s46 AS "pg_catalog"."text"])"#;
+        let out = super::item_details(sql).expect("ok");
+        assert_eq!(
+            out["column_defaults"],
+            json!([null, null, "NULL::[s46 AS \"pg_catalog\".\"text\"]"])
+        );
+
+        // The last of several defaults applies, even when it is a bare NULL.
+        let sql = r#"CREATE TABLE "materialize"."public"."t" ("a" [s20 AS "pg_catalog"."int4"] DEFAULT 1 DEFAULT 2, "b" [s20 AS "pg_catalog"."int4"] DEFAULT 5 DEFAULT NULL)"#;
+        let out = super::item_details(sql).expect("ok");
+        assert_eq!(out["column_defaults"], json!(["2", null]));
+
+        let sql =
+            r#"CREATE TABLE "t" FROM SOURCE [u1 AS "materialize"."public"."s"] (REFERENCE = "t")"#;
+        let out = super::item_details(sql).expect("ok");
+        assert_eq!(out["column_defaults"], json!(null));
+    }
+
+    #[mz_ore::test]
+    fn item_details_packs_as_jsonb_for_any_column_name() {
+        let sql = r#"CREATE TABLE "materialize"."public"."t" ("$serde_json::private::Number" [s20 AS "pg_catalog"."int4"] DEFAULT 5, "b" [s46 AS "pg_catalog"."text"])"#;
+        let out = super::item_details(sql).expect("ok");
+        assert_eq!(out["column_defaults"], json!(["5", null]));
+        mz_repr::adt::jsonb::Jsonb::from_serde_json(out).expect("packs as jsonb");
+    }
+
+    #[mz_ore::test]
+    fn item_details_reports_index_key_parts() {
+        let sql = r#"CREATE INDEX "t_idx" IN CLUSTER [u1] ON [u4 AS "materialize"."public"."t"] ("pg_catalog"."abs"("a"), "a" + 1, COALESCE("a", 0), 2)"#;
+        let out = super::item_details(sql).expect("ok");
+        assert_eq!(
+            out["key_parts"],
+            json!(["pg_catalog.abs(a)", "a + 1", "COALESCE(a, 0)", "2"])
+        );
     }
 
     /// Every error here is fatal to the whole of `mz_tables`/`mz_views`, not to
@@ -2264,5 +2448,72 @@ mod tests {
                    WITH (REFRESH = ON COMMIT) AS SELECT 1";
         let out = super::item_details(mv_sql_with_replacement).expect("ok");
         assert_eq!(out["replacement_target"], json!("u7"));
+    }
+
+    #[mz_ore::test]
+    fn catalog_type_list() {
+        let sql = "CREATE TYPE \"materialize\".\"public\".\"int4_list\" \
+                   AS LIST (ELEMENT TYPE = [s20 AS \"pg_catalog\".\"int4\"])";
+        let out = super::item_details(sql).expect("ok");
+        assert_eq!(
+            out,
+            json!({
+                "type": "type",
+                "type_kind": "list",
+                "category": "list",
+                "element_id": "s20",
+            })
+        );
+    }
+
+    #[mz_ore::test]
+    fn catalog_type_list_with_modifiers() {
+        let sql = "CREATE TYPE \"materialize\".\"public\".\"nums\" \
+                   AS LIST (ELEMENT TYPE = [s27 AS \"pg_catalog\".\"numeric\"](38, 2))";
+        let out = super::item_details(sql).expect("ok");
+        assert_eq!(out["element_id"], json!("s27"));
+        assert_eq!(out["element_modifiers"], json!("{38,2}"));
+    }
+
+    #[mz_ore::test]
+    fn catalog_type_map() {
+        let sql = "CREATE TYPE \"materialize\".\"public\".\"m\" \
+                   AS MAP (KEY TYPE = [s46 AS \"pg_catalog\".\"text\"], \
+                           VALUE TYPE = [s27 AS \"pg_catalog\".\"numeric\"](5, 2))";
+        let out = super::item_details(sql).expect("ok");
+        assert_eq!(
+            out,
+            json!({
+                "type": "type",
+                "type_kind": "map",
+                "category": "pseudo",
+                "key_id": "s46",
+                "value_id": "s27",
+                "value_modifiers": "{5,2}",
+            })
+        );
+    }
+
+    #[mz_ore::test]
+    fn catalog_type_record() {
+        let sql = "CREATE TYPE \"materialize\".\"public\".\"y1\" \
+                   AS (\"id\" [s20 AS \"pg_catalog\".\"int4\"], \
+                       \"name\" [s46 AS \"pg_catalog\".\"text\"])";
+        let out = super::item_details(sql).expect("ok");
+        assert_eq!(
+            out,
+            json!({
+                "type": "type",
+                "type_kind": "record",
+                "category": "composite",
+            })
+        );
+    }
+
+    #[mz_ore::test]
+    fn catalog_type_unresolved_element_is_an_error() {
+        let sql = "CREATE TYPE \"materialize\".\"public\".\"l\" AS LIST (ELEMENT TYPE = int4)";
+        let err = super::item_details(sql).unwrap_err();
+        assert!(err.contains("unresolved item name"), "{err}");
     }
 }

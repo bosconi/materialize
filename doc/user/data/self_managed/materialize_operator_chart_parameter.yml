@@ -7,9 +7,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 372
+  linenumber: 406
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: balancerd.defaultResources.limits
   type: object
   notationtype: ""
@@ -19,9 +20,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 381
+  linenumber: 426
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: balancerd.defaultResources.requests
   type: object
   notationtype: ""
@@ -31,9 +33,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 385
+  linenumber: 430
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: balancerd.enabled
   type: bool
   notationtype: ""
@@ -43,9 +46,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 364
+  linenumber: 398
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: balancerd.nodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -55,9 +59,36 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 368
+  linenumber: 402
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
+- key: balancerd.readinessProbePath
+  type: string
+  notationtype: ""
+  autodefault: ""
+  default: '`"/api/readyz"`'
+  autodescription: 'HTTP path of the balancerd readiness probe. `/api/readyz` fails once a pod reaches `balancerd_connection_high_watermark`, which removes it from the Service endpoints. Use `/api/livez` when the load balancer health-checks `/api/readyz` itself, for example an NLB whose targets the AWS Load Balancer Controller registers from the endpoints: deregistration cuts held sessions after the deregistration delay and excludes the pod from fail-open.'
+  description: ""
+  section: ""
+  column: 3
+  linenumber: 417
+  dependency: ""
+  isglobal: false
+  isdefaultgenerated: true
+- key: balancerd.terminationGracePeriodSeconds
+  type: int
+  notationtype: ""
+  autodefault: ""
+  default: '`600`'
+  autodescription: Termination grace period for balancerd pods. Keep it at least `balancerd_sigterm_listen_wait` plus `balancerd_sigterm_connection_wait` (10 minutes by default), or open connections are cut before they drain.
+  description: ""
+  section: ""
+  column: 3
+  linenumber: 421
+  dependency: ""
+  isglobal: false
+  isdefaultgenerated: true
 - key: balancerd.tolerations
   type: k8s/tolerations
   notationtype: k8s/tolerations
@@ -67,9 +98,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 376
+  linenumber: 410
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: clusterd.affinity
   type: k8s/affinity
   notationtype: k8s/affinity
@@ -79,9 +111,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 352
+  linenumber: 386
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: clusterd.nodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -91,9 +124,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 336
+  linenumber: 370
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: clusterd.priorityClassName
   type: string
   notationtype: ""
@@ -103,9 +137,10 @@
   description: PriorityClass to use for clusterd pods spawned by the operator. The PriorityClass must already exist. Kubernetes rejects a pod that names one it cannot resolve, so a typo here stops these pods being created at all.
   section: ""
   column: 3
-  linenumber: 360
+  linenumber: 394
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: clusterd.scratchfsNodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -115,9 +150,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 341
+  linenumber: 375
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: clusterd.swapNodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -127,9 +163,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 347
+  linenumber: 381
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: clusterd.tolerations
   type: k8s/tolerations
   notationtype: k8s/tolerations
@@ -139,9 +176,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 356
+  linenumber: 390
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: console.affinity
   type: k8s/affinity
   notationtype: k8s/affinity
@@ -151,9 +189,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 401
+  linenumber: 446
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: console.defaultResources.limits
   type: object
   notationtype: ""
@@ -163,9 +202,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 410
+  linenumber: 455
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: console.defaultResources.requests
   type: object
   notationtype: ""
@@ -175,9 +215,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 414
+  linenumber: 459
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: console.enabled
   type: bool
   notationtype: ""
@@ -187,9 +228,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 391
+  linenumber: 436
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: console.imageTagMapOverride
   type: object
   notationtype: ""
@@ -199,9 +241,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 393
+  linenumber: 438
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: console.nodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -211,9 +254,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 397
+  linenumber: 442
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: console.tolerations
   type: k8s/tolerations
   notationtype: k8s/tolerations
@@ -223,9 +267,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 405
+  linenumber: 450
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: environmentd.affinity
   type: k8s/affinity
   notationtype: k8s/affinity
@@ -235,9 +280,36 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 309
+  linenumber: 319
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
+- key: environmentd.defaultLivenessProbe
+  type: k8s/probe
+  notationtype: k8s/probe
+  autodefault: '``{}``'
+  default: ""
+  autodescription: Default liveness probe overrides for environmentd, overlaid onto the built-in TCP check against environmentd's SQL port. Only the fields set here are changed, and setting a handler (`exec`, `grpc`, `httpGet`, `tcpSocket`) replaces the built-in one. The Materialize CR's `environmentdLivenessProbe` is overlaid on top of this.
+  description: ""
+  section: ""
+  column: 3
+  linenumber: 356
+  dependency: ""
+  isglobal: false
+  isdefaultgenerated: false
+- key: environmentd.defaultReadinessProbe
+  type: k8s/probe
+  notationtype: k8s/probe
+  autodefault: '``{}``'
+  default: ""
+  autodescription: Default readiness probe overrides for environmentd, overlaid onto the built-in TCP check against environmentd's SQL port. Only the fields set here are changed, and setting a handler (`exec`, `grpc`, `httpGet`, `tcpSocket`) replaces the built-in one. The Materialize CR's `environmentdReadinessProbe` is overlaid on top of this.
+  description: ""
+  section: ""
+  column: 3
+  linenumber: 348
+  dependency: ""
+  isglobal: false
+  isdefaultgenerated: false
 - key: environmentd.defaultResources.limits
   type: object
   notationtype: ""
@@ -247,9 +319,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 322
+  linenumber: 332
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: environmentd.defaultResources.requests
   type: object
   notationtype: ""
@@ -259,9 +332,23 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 326
+  linenumber: 336
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
+- key: environmentd.defaultStartupProbe
+  type: k8s/probe
+  notationtype: k8s/probe
+  autodefault: '``{}``'
+  default: ""
+  autodescription: Default startup probe for environmentd. Liveness and readiness checks are held off until it succeeds. No startup probe runs unless this or the Materialize CR's `environmentdStartupProbe` sets one. It is overlaid onto the built-in TCP check against environmentd's SQL port in the same way as `defaultReadinessProbe`.
+  description: ""
+  section: ""
+  column: 3
+  linenumber: 364
+  dependency: ""
+  isglobal: false
+  isdefaultgenerated: false
 - key: environmentd.nodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -271,9 +358,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 305
+  linenumber: 315
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: environmentd.priorityClassName
   type: string
   notationtype: ""
@@ -283,9 +371,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 317
+  linenumber: 327
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: environmentd.tolerations
   type: k8s/tolerations
   notationtype: k8s/tolerations
@@ -295,9 +384,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 313
+  linenumber: 323
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: networkPolicies.egress.cidrs
   type: list
   notationtype: ""
@@ -307,9 +397,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 474
+  linenumber: 521
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: networkPolicies.egress.enabled
   type: bool
   notationtype: ""
@@ -319,9 +410,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 472
+  linenumber: 519
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: networkPolicies.enabled
   type: bool
   notationtype: ""
@@ -331,9 +423,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 459
+  linenumber: 506
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: networkPolicies.ingress.cidrs
   type: list
   notationtype: ""
@@ -343,9 +436,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 468
+  linenumber: 515
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: networkPolicies.ingress.enabled
   type: bool
   notationtype: ""
@@ -355,9 +449,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 466
+  linenumber: 513
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: networkPolicies.internal.enabled
   type: bool
   notationtype: ""
@@ -367,9 +462,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 462
+  linenumber: 509
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: observability.enabled
   type: bool
   notationtype: ""
@@ -379,9 +475,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 440
+  linenumber: 485
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: observability.podMetrics.enabled
   type: bool
   notationtype: ""
@@ -391,9 +488,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 445
+  linenumber: 490
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: observability.prometheus.scrapeAnnotations.enabled
   type: bool
   notationtype: ""
@@ -403,9 +501,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 449
+  linenumber: 494
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.additionalMaterializeCRDColumns
   type: object
   notationtype: ""
@@ -415,9 +514,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 77
+  linenumber: 87
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.affinity
   type: k8s/affinity
   notationtype: k8s/affinity
@@ -427,9 +527,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 280
+  linenumber: 290
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: operator.args.enableDatabaseNetworkPolicies
   type: bool
   notationtype: ""
@@ -442,6 +543,7 @@
   linenumber: 63
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.enableInternalStatementLogging
   type: bool
   notationtype: ""
@@ -454,6 +556,7 @@
   linenumber: 39
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.enableLicenseKeyChecks
   type: bool
   notationtype: ""
@@ -466,6 +569,20 @@
   linenumber: 58
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
+- key: operator.args.enableUserNamespaces
+  type: bool
+  notationtype: ""
+  autodefault: ""
+  default: '`false`'
+  autodescription: 'Whether to run the operator, environmentd, clusterd, balancerd, and console pods in Kubernetes user namespaces (`hostUsers: false`), so that root inside a container maps to an unprivileged user on the node. Nodes must support it: Linux 6.3 or later (for idmapped mounts on tmpfs-backed volumes such as Secrets and emptyDir), containerd 2.0 or later or CRI-O 1.25 or later, and a nonzero `user.max_user_namespaces` sysctl. Bottlerocket sets that sysctl to 0, so pods there fail to start until it is raised. Changing this for an existing Materialize instance requires a rollout to take effect.'
+  description: ""
+  section: ""
+  column: 5
+  linenumber: 73
+  dependency: ""
+  isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.installV1CRD
   type: bool
   notationtype: ""
@@ -475,9 +592,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 68
+  linenumber: 78
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.startupLogFilter
   type: string
   notationtype: ""
@@ -490,6 +608,7 @@
   linenumber: 38
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.statementLoggingMaxSampleRate
   type: float
   notationtype: ""
@@ -502,6 +621,7 @@
   linenumber: 48
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.statementLoggingTargetDataRate
   type: int
   notationtype: ""
@@ -514,6 +634,7 @@
   linenumber: 56
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.args.webhookCertReloadInterval
   type: string
   notationtype: ""
@@ -523,9 +644,10 @@
   description: How often orchestratord reloads its webhook TLS certificate from disk and, when the CA changes, refreshes the conversion webhook's CA bundle. Must be shorter than the certificate's lifetime. Accepts a humantime duration (e.g. "1h", "30m"). Leave null to use the binary default. Only used if `installV1CRD` is true.
   section: ""
   column: 5
-  linenumber: 74
+  linenumber: 84
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.certificate.caDuration
   type: string
   notationtype: ""
@@ -535,9 +657,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 96
+  linenumber: 106
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.certificate.caRenewBefore
   type: string
   notationtype: ""
@@ -547,9 +670,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 99
+  linenumber: 109
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.certificate.secretName
   type: string
   notationtype: ""
@@ -559,9 +683,10 @@
   description: Name of a secret in the operator's namespace containing ca.crt, tls.crt, and tls.key entries. Only used if `source` is "secret".
   section: ""
   column: 5
-  linenumber: 91
+  linenumber: 101
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.certificate.source
   type: string
   notationtype: ""
@@ -571,9 +696,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 89
+  linenumber: 99
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.aws.accountID
   type: string
   notationtype: ""
@@ -583,9 +709,10 @@
   description: ""
   section: ""
   column: 9
-  linenumber: 116
+  linenumber: 126
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.aws.enabled
   type: bool
   notationtype: ""
@@ -595,9 +722,10 @@
   description: ""
   section: ""
   column: 9
-  linenumber: 114
+  linenumber: 124
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.aws.iam.roles.connection
   type: string
   notationtype: ""
@@ -607,9 +735,10 @@
   description: ""
   section: ""
   column: 13
-  linenumber: 122
+  linenumber: 132
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.aws.iam.roles.environment
   type: string
   notationtype: ""
@@ -619,9 +748,10 @@
   description: ""
   section: ""
   column: 13
-  linenumber: 120
+  linenumber: 130
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.gcp
   type: object
   notationtype: ""
@@ -631,9 +761,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 125
+  linenumber: 135
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.clusterLocation
   type: string
   notationtype: ""
@@ -643,9 +774,10 @@
   description: ""
   section: ""
   column: 11
-  linenumber: 144
+  linenumber: 154
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.clusterName
   type: string
   notationtype: ""
@@ -655,9 +787,10 @@
   description: ""
   section: ""
   column: 11
-  linenumber: 142
+  linenumber: 152
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.notificationSubscription
   type: string
   notationtype: ""
@@ -667,9 +800,10 @@
   description: ""
   section: ""
   column: 11
-  linenumber: 140
+  linenumber: 150
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.providers.gcp.nodeUpgradeRolloutTrigger.watchedNodePools
   type: list
   notationtype: ""
@@ -679,9 +813,10 @@
   description: ""
   section: ""
   column: 11
-  linenumber: 146
+  linenumber: 156
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.region
   type: string
   notationtype: ""
@@ -691,9 +826,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 108
+  linenumber: 118
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.cloudProvider.type
   type: string
   notationtype: ""
@@ -703,9 +839,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 105
+  linenumber: 115
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultReplicationFactor.analytics
   type: int
   notationtype: ""
@@ -715,9 +852,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 271
+  linenumber: 281
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultReplicationFactor.probe
   type: int
   notationtype: ""
@@ -727,9 +865,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 269
+  linenumber: 279
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultReplicationFactor.support
   type: int
   notationtype: ""
@@ -739,9 +878,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 270
+  linenumber: 280
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultReplicationFactor.system
   type: int
   notationtype: ""
@@ -751,9 +891,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 268
+  linenumber: 278
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.analytics
   type: string
   notationtype: ""
@@ -763,9 +904,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 266
+  linenumber: 276
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.catalogServer
   type: string
   notationtype: ""
@@ -775,9 +917,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 265
+  linenumber: 275
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.default
   type: string
   notationtype: ""
@@ -787,9 +930,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 261
+  linenumber: 271
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.probe
   type: string
   notationtype: ""
@@ -799,9 +943,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 263
+  linenumber: 273
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.support
   type: string
   notationtype: ""
@@ -811,9 +956,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 264
+  linenumber: 274
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.defaultSizes.system
   type: string
   notationtype: ""
@@ -823,9 +969,10 @@
   description: ""
   section: ""
   column: 7
-  linenumber: 262
+  linenumber: 272
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.clusters.swap_enabled
   type: bool
   notationtype: ""
@@ -835,9 +982,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 153
+  linenumber: 163
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.image.pullPolicy
   type: string
   notationtype: ""
@@ -850,6 +998,7 @@
   linenumber: 18
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.image.repository
   type: string
   notationtype: ""
@@ -862,11 +1011,12 @@
   linenumber: 14
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.image.tag
   type: string
   notationtype: ""
   autodefault: ""
-  default: '`"v26.47.0"`'
+  default: '`"v26.54.0"`'
   autodescription: The tag/version of the operator image to be used
   description: ""
   section: ""
@@ -874,6 +1024,7 @@
   linenumber: 16
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.nodeSelector
   type: k8s/nodeSelector
   notationtype: k8s/nodeSelector
@@ -883,9 +1034,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 276
+  linenumber: 286
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: operator.podDisruptionBudget.enabled
   type: bool
   notationtype: ""
@@ -898,6 +1050,7 @@
   linenumber: 30
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.podDisruptionBudget.maxUnavailable
   type: int
   notationtype: ""
@@ -910,6 +1063,7 @@
   linenumber: 34
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.replicas
   type: int
   notationtype: ""
@@ -922,6 +1076,7 @@
   linenumber: 24
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.resources.limits
   type: object
   notationtype: ""
@@ -931,9 +1086,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 292
+  linenumber: 302
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.resources.requests
   type: object
   notationtype: ""
@@ -943,9 +1099,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 288
+  linenumber: 298
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.secretsController
   type: string
   notationtype: ""
@@ -955,9 +1112,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 299
+  linenumber: 309
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: operator.tolerations
   type: k8s/tolerations
   notationtype: k8s/tolerations
@@ -967,9 +1125,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 284
+  linenumber: 294
   dependency: ""
   isglobal: false
+  isdefaultgenerated: false
 - key: rbac.create
   type: bool
   notationtype: ""
@@ -979,9 +1138,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 421
+  linenumber: 466
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: schedulerName
   type: string
   notationtype: ""
@@ -991,9 +1151,10 @@
   description: Optionally use a non-default kubernetes scheduler.
   section: ""
   column: 1
-  linenumber: 424
+  linenumber: 469
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: serviceAccount.annotations
   type: object
   notationtype: ""
@@ -1003,9 +1164,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 435
+  linenumber: 480
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: serviceAccount.create
   type: bool
   notationtype: ""
@@ -1015,9 +1177,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 429
+  linenumber: 474
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: serviceAccount.name
   type: string
   notationtype: ""
@@ -1027,9 +1190,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 431
+  linenumber: 476
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.allowVolumeExpansion
   type: bool
   notationtype: ""
@@ -1039,9 +1203,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 515
+  linenumber: 562
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.create
   type: bool
   notationtype: ""
@@ -1051,9 +1216,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 501
+  linenumber: 548
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.name
   type: string
   notationtype: ""
@@ -1063,9 +1229,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 504
+  linenumber: 551
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.parameters
   type: object
   notationtype: ""
@@ -1075,9 +1242,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 510
+  linenumber: 557
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.provisioner
   type: string
   notationtype: ""
@@ -1087,9 +1255,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 507
+  linenumber: 554
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.reclaimPolicy
   type: string
   notationtype: ""
@@ -1099,9 +1268,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 516
+  linenumber: 563
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: storage.storageClass.volumeBindingMode
   type: string
   notationtype: ""
@@ -1111,9 +1281,10 @@
   description: ""
   section: ""
   column: 5
-  linenumber: 517
+  linenumber: 564
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: telemetry.enabled
   type: bool
   notationtype: ""
@@ -1123,9 +1294,10 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 452
+  linenumber: 497
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true
 - key: tls.defaultCertificateSpecs
   type: object
   notationtype: ""
@@ -1135,6 +1307,7 @@
   description: ""
   section: ""
   column: 3
-  linenumber: 478
+  linenumber: 525
   dependency: ""
   isglobal: false
+  isdefaultgenerated: true

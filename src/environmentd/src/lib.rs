@@ -232,6 +232,10 @@ pub struct Config {
     /// If `Some`, force running builtin schema migration using the specified
     /// migration mechanism ("evolution" or "replacement").
     pub force_builtin_schema_migration: Option<String>,
+    /// See [`BootstrapArgs::force_catalog_migration`].
+    pub force_catalog_migration: bool,
+    /// See [`mz_adapter::Config::pinned_plans_dir`].
+    pub pinned_plans_dir: Option<PathBuf>,
 }
 
 /// Configuration for the Catalog.
@@ -241,6 +245,8 @@ pub struct CatalogConfig {
     pub persist_clients: Arc<PersistClientCache>,
     /// Persist catalog metrics.
     pub metrics: Arc<mz_catalog::durable::Metrics>,
+    /// Whether catalog init skips persist parts that hold only audit log entries.
+    pub skip_audit_log_parts: bool,
 }
 
 pub struct Listener<C> {
@@ -482,6 +488,11 @@ impl Listeners {
             BUILD_INFO.semver_version(),
             Some(config.controller.deploy_generation),
             Arc::clone(&config.catalog_config.metrics),
+            if config.catalog_config.skip_audit_log_parts {
+                mz_catalog::durable::AuditLogParts::Skip
+            } else {
+                mz_catalog::durable::AuditLogParts::Fetch
+            },
         )
         .await?;
 
@@ -683,6 +694,7 @@ impl Listeners {
             default_cluster_replication_factor: config.bootstrap_default_cluster_replication_factor,
             bootstrap_role: config.bootstrap_role,
             cluster_replica_size_map: config.cluster_replica_sizes.clone(),
+            force_catalog_migration: config.force_catalog_migration,
         };
 
         let (caught_up_trigger, bootstrapped) = if read_only {
@@ -695,6 +707,7 @@ impl Listeners {
                 deploy_generation: config.controller.deploy_generation,
                 deployment_state: deployment_state.clone(),
                 catalog_metrics: Arc::clone(&config.catalog_config.metrics),
+                skip_audit_log_parts: config.catalog_config.skip_audit_log_parts,
                 caught_up_max_wait: with_0dt_deployment_max_wait,
                 panic_after_timeout: enable_0dt_deployment_panic_after_timeout,
                 bootstrap_args: bootstrap_args.clone(),
@@ -831,6 +844,7 @@ impl Listeners {
             license_key: config.license_key,
             external_login_password_mz_system: config.external_login_password_mz_system,
             force_builtin_schema_migration: config.force_builtin_schema_migration,
+            pinned_plans_dir: config.pinned_plans_dir,
         })
         .instrument(info_span!("adapter::serve"))
         .await?;

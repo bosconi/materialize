@@ -1,7 +1,7 @@
 [package]
 name = "mz-environmentd"
 description = "Manages a single Materialize environment."
-version = "26.49.0-dev.0"
+version = "26.56.0-dev.0"
 authors = ["Materialize, Inc."]
 license = "proprietary"
 edition.workspace = true
@@ -31,7 +31,7 @@ http-body-util.workspace = true
 humantime.workspace = true
 hyper.workspace = true
 hyper-openssl.workspace = true
-hyper-tls.workspace = true
+hyper-rustls.workspace = true
 hyper-util.workspace = true
 include_dir.workspace = true
 ipnet.workspace = true
@@ -80,6 +80,7 @@ mz-service = { path = "../service" }
 mz-sql = { path = "../sql" }
 mz-sql-parser = { path = "../sql-parser" }
 mz-storage-types = { path = "../storage-types" }
+mz-tls-util = { path = "../tls-util" }
 mz-tracing = { path = "../tracing", optional = true }
 nix.workspace = true
 num_cpus.workspace = true
@@ -122,12 +123,12 @@ url.workspace = true
 assert_cmd.workspace = true
 bytes.workspace = true
 datadriven.workspace = true
-fallible-iterator.workspace = true
 flate2.workspace = true
 http-body-util.workspace = true
 insta.workspace = true
 itertools.workspace = true
 jsonwebtoken.workspace = true
+mz-compute-types = { path = "../compute-types" }
 mz-environmentd = { path = "../environmentd", default-features = false, features = ["test"] }
 mz-oidc-mock = { path = "../oidc-mock", default-features = false }
 mz-pgrepr = { path = "../pgrepr" }

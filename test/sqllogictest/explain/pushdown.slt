@@ -180,6 +180,20 @@ SELECT count(*) FROM mixed_nan WHERE value = 0.0::double precision
 ----
 1
 
+# `->>` maps a JSON null to SQL NULL, so a part where key "k" is JSON null in
+# every row matches a filter that tests a comparison on it for NULL.
+
+statement ok
+CREATE TABLE json_nulls (j jsonb)
+
+statement ok
+INSERT INTO json_nulls VALUES ('{"k": null}')
+
+query I
+SELECT count(*) FROM json_nulls WHERE COALESCE(((j ->> 'k') = 'a')::int, 2) = 2
+----
+1
+
 simple conn=mz_system,user=mz_system
 ALTER SYSTEM RESET persist_stats_audit_percent
 ----
@@ -236,6 +250,26 @@ SELECT count(*) FROM rt WHERE lower(r) IS NULL
 ----
 2
 
+# The element type of `ARRAY[ROW(1), ROW(a)]` has to allow the NULL field
+# that `ROW(a)` holds when `a` is NULL. Otherwise the pushdown interpreter
+# panics on a part where `a` is NULL in every row.
+
+statement ok
+CREATE TABLE null_rows (a int)
+
+statement ok
+INSERT INTO null_rows VALUES (NULL)
+
+query TIIII
+EXPLAIN FILTER PUSHDOWN FOR SELECT * FROM null_rows WHERE array_length(ARRAY[ROW(1), ROW(a)], 1) = 2
+----
+materialize.public.null_rows  1298  1298  1  1
+
+query I
+SELECT count(*) FROM null_rows WHERE array_length(ARRAY[ROW(1), ROW(a)], 1) = 2
+----
+1
+
 # EXPLAIN FILTER PUSHDOWN FOR MATERIALIZED VIEW is also supported
 
 statement ok
@@ -253,7 +287,9 @@ materialize.public.numbers  1313  0  1  0
 # MATERIALIZED VIEW panicked with "missing compute collection" when the view's
 # plan imported an index that was dropped after the view was created. The
 # dropped index no longer has a compute collection, but the view's dataflow
-# keeps running and reading from it.
+# keeps running and reading from it. Dropping an index that a view reads from
+# is refused unless enable_drop_in_use_index is set, so set it for the
+# duration of this scenario.
 
 statement ok
 CREATE INDEX numbers_value_idx ON numbers (value);
@@ -261,8 +297,21 @@ CREATE INDEX numbers_value_idx ON numbers (value);
 statement ok
 CREATE MATERIALIZED VIEW indexed_numbers AS SELECT * FROM numbers WHERE value > 10000;
 
+statement error cannot drop index "numbers_value_idx": still depended upon by materialized view "indexed_numbers"
+DROP INDEX numbers_value_idx;
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM SET enable_drop_in_use_index = true;
+----
+COMPLETE 0
+
 statement ok
 DROP INDEX numbers_value_idx;
+
+simple conn=mz_system,user=mz_system
+ALTER SYSTEM RESET enable_drop_in_use_index;
+----
+COMPLETE 0
 
 # The view's plan reads entirely from the (dropped) index, so there are no
 # storage imports to report stats for.

@@ -11,16 +11,20 @@
 # during CI and find associated open GitHub issues in Materialize repository.
 
 import argparse
+import html
 import json
 import mmap
 import os
 import re
+import subprocess
 import sys
+import time
 import traceback
 import urllib.parse
+from collections import deque
 from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from itertools import chain
 from textwrap import dedent
 from typing import Any
@@ -33,7 +37,11 @@ from materialize.buildkite import (
     add_annotation_raw,
     get_artifact_url,
 )
-from materialize.buildkite_insights.buildkite_api import builds_api, generic_api
+from materialize.buildkite_insights.buildkite_api import (
+    builds_api,
+    generic_api,
+    logs_api,
+)
 from materialize.buildkite_insights.buildkite_api.buildkite_constants import (
     BUILDKITE_RELEVANT_COMPLETED_BUILD_STEP_STATES,
 )
@@ -102,6 +110,7 @@ ERROR_RE = re.compile(
     | :\ test\ timed\ out
     | :\ ci-cleanup\ workflow\ failed
     | very\ slow\ coordinator\ message
+    | malicious\ package: # ci/lint-malicious-deps.sh
     # Only notifying on unexpected failures. INT, TRAP, BUS, FPE, SEGV, PIPE
     | \ ANOM_ABEND\ .*\ sig=(2|5|7|8|11|13)
     # \s\S is any character including newlines, so this matches multiline strings
@@ -110,6 +119,8 @@ ERROR_RE = re.compile(
     # cargo-fuzz crash, emitted by the cargo-fuzz mzcompose runner (one block
     # per failing target, with the crash input and a reproduce command)
     | ----------\ CARGO-FUZZ\ FAILURE\ START\ ----------[\s\S]*?----------\ CARGO-FUZZ\ FAILURE\ END\ ----------
+    # failing property of an Antithesis run, emitted by test/antithesis-results
+    | ----------\ ANTITHESIS\ FAILURE\ START\ ----------[\s\S]*?----------\ ANTITHESIS\ FAILURE\ END\ ----------
     # output consistency tests
     # | possibly\ invalid\ operation\ specification # disabled
     # for miri test summary
@@ -129,6 +140,14 @@ ERROR_RE = re.compile(
     .* $
     """,
     re.VERBOSE | re.MULTILINE,
+)
+
+# An Antithesis failure of ERROR_RE that links its report, as
+# test/antithesis-results prints it.
+ANTITHESIS_FAILURE_RE = re.compile(
+    r"---------- ANTITHESIS FAILURE START ----------\n(?P<body>.*)\n"
+    r"report: (?P<report>https://\S+)\n---------- ANTITHESIS FAILURE END ----------",
+    re.DOTALL,
 )
 
 # Panics are multiline and our log lines of multiple services are interleaved,
@@ -160,6 +179,10 @@ IGNORE_RE = re.compile(
     # Expected in cluster test
     | cluster-clusterd[12]-1\ .*\ halting\ process:\ new\ timely\ configuration\ does\ not\ match\ existing\ timely\ configuration
     | cluster-clusterd1-1\ .*\ replica\ expired
+    # Expected in cluster test-memory-limiter and test-memory-limiter-swap-size,
+    # the latter matched by the 640 MiB heap limit of its small replica
+    | cluster-clusterd1-1\ .*\ memory\ utilization\ exceeded\ configured\ limits
+    | cluster-materialized-1\ .*\ memory\ utilization\ exceeded\ configured\ limits\ memory_usage=\d+\ memory_limit=671088640\b
     # Emitted by tests employing explicit mz_panic()
     | forced\ panic
     # Emitted by broken_statements.slt in order to stop panic propagation, as 'forced panic' will unwantedly panic the `environmentd` thread.
@@ -211,11 +234,6 @@ IGNORE_RE = re.compile(
     | cannot\ load\ unknown\ system\ parameter
     # Occurs in Orchestratord test when restarting
     | comm="containerd"\ exe="/usr/local/bin/containerd"\ sig=11
-    # TODO: Reenable when https://linear.app/materializeinc/issue/SQL-402 is fixed
-    | limits-materialized-.* \| .* very\ slow\ coordinator\ message
-    | zippy-materialized.* \| .* very\ slow\ coordinator\ message
-    | sqlsmith-mz.* \| .* very\ slow\ coordinator\ message
-    | sqlsmith-mz.* \| .* panicked\ at\ src/ore/src/overflowing.rs.*\ Overflow
     # Expected on AWS in RQG because of build
     | comm="check"\ exe="/usr/bin/qemu-
     # Handled by panic already
@@ -240,11 +258,28 @@ PRODUCT_LIMITS_FIND_IGNORE_RE = re.compile(
     re.VERBOSE | re.MULTILINE,
 )
 
+# `try` in misc/shlib/shlib.bash and `run_parallel` in parallel_task.py print a
+# heading naming a command, its output, then FAILED_COMMAND_RE if it failed.
+COMMAND_HEADING_RE = re.compile(r"^(?:---|\+\+\+) (?:✗ (?:\[[\d. ]+s\] )?)?(.+)$")
+FAILED_COMMAND_RE = re.compile(r"^(?:\^\^\^ )?🚨 Failed: (.+)$")
+# A failed libtest test's output, without the backtrace.
+TEST_FAILURE_RE = re.compile(
+    r"^---- .* stdout ----(?:\n(?!---- |failures:$|stack backtrace:$).*)*",
+    re.MULTILINE,
+)
+# A rustc, Clippy, rustdoc, rustfmt or cargo-deny error. Requiring a location
+# skips Cargo's own summaries, like "error: doctest failed".
+COMPILER_ERROR_RE = re.compile(
+    r"^error(?:\[[\w-]+\])?: .*\n *(?:-->|┌─) .*(?:\n(?!error|warning).+)*",
+    re.MULTILINE,
+)
+
 
 @dataclass
 class ErrorLog:
     match: bytes
     file: str
+    max_lines: int | None = None
 
 
 @dataclass
@@ -275,16 +310,35 @@ class ObservedError(ObservedBaseError):
     location_url: str | None = None
     max_error_length: int = 10000
     max_details_length: int = 10000
+    # Cut only in the markdown, so that a known issue's ci-regexp sees the
+    # whole message.
+    max_error_lines: int | None = None
     occurrences: int = 1
+    report_url: str | None = None
 
     def error_message_as_markdown(self) -> str:
-        return format_message_as_code_block(self.error_message, self.max_error_length)
+        message = self.error_message
+        if self.max_error_lines is not None:
+            lines = message.splitlines()
+            if len(lines) > self.max_error_lines:
+                n = self.max_error_lines // 2
+                lines = [*lines[:n], "[...]", *lines[len(lines) - n :]]
+            # Narrow enough that cropping to max_error_length keeps the last line.
+            width = self.max_error_length // (self.max_error_lines + 1) - 1
+            message = "\n".join(line[:width] for line in lines)
+        return format_message_as_code_block(message, self.max_error_length)
 
     def error_details_as_markdown(self) -> str:
         if self.error_details is None:
             return ""
 
         return f"\n{format_message_as_code_block(self.error_details, self.max_details_length)}"
+
+    def report_as_markdown(self) -> str:
+        if self.report_url is None:
+            return ""
+
+        return f'\n<a href="{self.report_url}">Report</a>'
 
     def error_message_as_text(self) -> str:
         return crop_text(self.error_message, self.max_error_length)
@@ -341,7 +395,7 @@ class ObservedErrorWithIssue(ObservedError, WithIssue):
 
     def to_markdown(self) -> str:
         ci_failures_url = f"https://ci.dev.materialize.com/#failures?issue={urllib.parse.quote(self._get_issue_id(), safe='')}"
-        return f'<a href="{ci_failures_url}">{self.error_type}</a> <a href="{self.issue_url}">{self.issue_title} ({self._get_issue_presentation()})</a> in {self.location_as_markdown()}:\n{self.error_message_as_markdown()}{self.error_details_as_markdown()}{self.additional_collapsed_error_details_as_markdown()}'
+        return f'<a href="{ci_failures_url}">{self.error_type}</a> <a href="{self.issue_url}">{self.issue_title} ({self._get_issue_presentation()})</a> in {self.location_as_markdown()}:\n{self.error_message_as_markdown()}{self.error_details_as_markdown()}{self.report_as_markdown()}{self.additional_collapsed_error_details_as_markdown()}'
 
 
 @dataclass(kw_only=True, unsafe_hash=True)
@@ -351,7 +405,7 @@ class ObservedErrorWithLocation(ObservedError):
 
     def to_markdown(self) -> str:
         ci_failures_url = f"https://ci.dev.materialize.com/#failures?content={urllib.parse.quote(self.error_message_as_text()[:2000], safe='')}"
-        return f'<a href="{ci_failures_url}">{self.error_type}</a> in {self.location_as_markdown()}:\n{self.error_message_as_markdown()}{self.error_details_as_markdown()}{self.additional_collapsed_error_details_as_markdown()}'
+        return f'<a href="{ci_failures_url}">{self.error_type}</a> in {self.location_as_markdown()}:\n{self.error_message_as_markdown()}{self.error_details_as_markdown()}{self.report_as_markdown()}{self.additional_collapsed_error_details_as_markdown()}'
 
 
 @dataclass(kw_only=True, unsafe_hash=True)
@@ -412,21 +466,34 @@ class Annotation:
 
             error_markdown = ""
             for error in errors:
-                if len(error_markdown) > available_length:
+                if available_length <= 0:
                     error_markdown = error_markdown + "* Further errors exist!\n"
                     break
 
-                error_markdown = error_markdown + (
-                    f"* {error.to_markdown()}{error.occurrences_to_markdown()}\n"
-                )
+                if (
+                    os.getenv("BUILDKITE_STEP_KEY") == "cargo-bench"
+                    and isinstance(error, ObservedError)
+                    and error.error_message.startswith("benchmark regressions:")
+                    and error.error_details
+                ):
+                    heading = replace(error, error_details=None).to_markdown()
+                    table = fit_regression_table(
+                        error.error_details, available_length - len(heading.encode())
+                    )
+                    rendered = f"{heading}\n\n{table}\n"
+                else:
+                    rendered = error.to_markdown()
+                entry = f"* {rendered}{error.occurrences_to_markdown()}\n"
+                error_markdown += entry
+                available_length -= len(entry.encode())
 
             return "\n" + error_markdown.strip()
 
         markdown += errors_to_markdown(
-            self.unknown_errors, approx_max_length - len(markdown)
+            self.unknown_errors, approx_max_length - len(markdown.encode())
         )
         markdown += errors_to_markdown(
-            self.known_errors, approx_max_length - len(markdown)
+            self.known_errors, approx_max_length - len(markdown.encode())
         )
 
         markdown += f"\n<details><summary>Test details & reproducer</summary>\n{self.test_desc}\n<pre>{self.test_cmd}</pre>\n</details>\n"
@@ -458,8 +525,39 @@ and finds associated open GitHub issues in Materialize repository.""",
             "occurrence. Logs without the marker are scanned in full."
         ),
     )
-    parser.add_argument("log_files", nargs="+", help="log files to search in")
+    parser.add_argument(
+        "--buildkite-log-until",
+        metavar="MARKER",
+        help="also search this job's log on Buildkite, up to the last MARKER",
+    )
+    parser.add_argument(
+        "--failures-only",
+        action="store_true",
+        help="record nothing in test analytics, as only failures would be",
+    )
+    parser.add_argument("log_files", nargs="*", help="log files to search in")
     args = parser.parse_args()
+
+    if args.buildkite_log_until:
+        # Unlike output the caller captures, Buildkite's log has secrets redacted.
+        try:
+            args.log_files.insert(0, write_buildkite_log(args.buildkite_log_until))
+        except Exception as e:
+            if not args.test_result:
+                raise
+            print(f"Could not retrieve the Buildkite job log: {e}", file=sys.stderr)
+            add_annotation_raw(
+                style="error",
+                markdown=(
+                    f'<a href="#{html.escape(os.environ["BUILDKITE_JOB_ID"])}">'
+                    f"{html.escape(get_suite_name())}</a> failed "
+                    f"(exit status {args.test_result}).\n\n"
+                    "Could not retrieve the job log for error analysis:\n"
+                    f"<pre>{html.escape(str(e))}</pre>\n"
+                    "See the linked job for the command output."
+                ),
+            )
+            return args.test_result
 
     test_analytics_config = create_test_analytics_config_with_hostname(
         args.cloud_hostname
@@ -467,7 +565,8 @@ and finds associated open GitHub issues in Materialize repository.""",
     test_analytics = TestAnalyticsDb(test_analytics_config)
 
     # always insert a build job regardless whether it has annotations or not
-    test_analytics.builds.add_build_job(was_successful=args.test_result == 0)
+    if not args.failures_only:
+        test_analytics.builds.add_build_job(was_successful=args.test_result == 0)
 
     number_of_unknown_errors, ignore_failure = annotate_logged_errors(
         args.log_files,
@@ -479,7 +578,8 @@ and finds associated open GitHub issues in Materialize repository.""",
     )
 
     try:
-        test_analytics.submit_updates()
+        if not args.failures_only:
+            test_analytics.submit_updates()
     except Exception as e:
         if not isinstance(e, TestAnalyticsUploadError):
             print(traceback.format_exc())
@@ -543,20 +643,15 @@ def annotate_unexplained_failure(
     test_desc: str,
     test_result: int,
     build_history_on_main: BuildHistory | None = None,
+    log_file: str | None = None,
 ) -> None:
     """
     Safety net: the test failed, but there are no unknown or known errors to
     explain it with, so annotate the failure anyway so that it doesn't go
-    unnoticed, and show the current failures on main branch.
-    Only fetch the main branch status when we are running in CI, but not on
-    main, so inside of a PR or a release branch instead.
+    unnoticed, with the end of `log_file` and the current failures on main
+    branch.
     """
-    if (
-        ui.env_is_truthy("BUILDKITE")
-        and os.getenv("BUILDKITE_BRANCH") != "main"
-        and test_result != 0
-        and get_job_state() not in ("canceling", "canceled")
-    ):
+    if ui.env_is_truthy("BUILDKITE") and test_result != 0 and not job_was_canceled():
         annotation = Annotation(
             suite_name=get_suite_name(),
             buildkite_job_id=os.getenv("BUILDKITE_JOB_ID", ""),
@@ -572,7 +667,13 @@ def annotate_unexplained_failure(
             test_desc=test_desc,
             ignore_failure=False,
         )
-        add_annotation_raw(style="error", markdown=annotation.to_markdown())
+        markdown = annotation.to_markdown()
+        if log_file:
+            markdown += "\n    [...]"
+            with open(log_file, errors="replace") as f:
+                for line in deque(f, 20):
+                    markdown += f"\n    {line.rstrip()[:500]}"
+        add_annotation_raw(style="error", markdown=markdown)
 
         store_annotation_in_test_analytics(test_analytics, annotation)
 
@@ -616,7 +717,13 @@ def annotate_logged_errors(
     if not errors:
         # No error pattern was detected in the logs and no junit report
         # contains an error, but the test may still have failed.
-        annotate_unexplained_failure(test_analytics, test_cmd, test_desc, test_result)
+        annotate_unexplained_failure(
+            test_analytics,
+            test_cmd,
+            test_desc,
+            test_result,
+            log_file=log_files[0] if log_files else None,
+        )
         return (0, False)
 
     step_key: str = os.getenv("BUILDKITE_STEP_KEY", "")
@@ -625,14 +732,15 @@ def annotate_logged_errors(
     token = os.getenv("GITHUB_CI_ISSUE_REFERENCE_CHECKER_TOKEN") or os.getenv(
         "GITHUB_TOKEN"
     )
-    known_issues, issues_with_invalid_regex = get_known_issues_from_github(token)
-    linear_known_issues, linear_issues_with_invalid_regex = (
-        get_known_issues_from_linear()
-    )
-    known_issues.extend(linear_known_issues)
+    # The first matching issue wins, so Linear issues come first. Issues moved
+    # from database-issues to Linear stay behind closed with the same
+    # ci-regexp.
+    known_issues, linear_issues_with_invalid_regex = get_known_issues_from_linear()
+    github_known_issues, issues_with_invalid_regex = get_known_issues_from_github(token)
+    known_issues.extend(github_known_issues)
     unknown_errors: list[ObservedBaseError] = []
-    unknown_errors.extend(issues_with_invalid_regex)
     unknown_errors.extend(linear_issues_with_invalid_regex)
+    unknown_errors.extend(issues_with_invalid_regex)
 
     job = os.getenv("BUILDKITE_JOB_ID")
 
@@ -649,6 +757,8 @@ def annotate_logged_errors(
         location_url: str | None,
         additional_collapsed_error_details_header: str | None = None,
         additional_collapsed_error_details: str | None = None,
+        report_url: str | None = None,
+        max_error_lines: int | None = None,
     ):
         search_string = error_message.encode()
         if error_details is not None:
@@ -681,6 +791,8 @@ def annotate_logged_errors(
                             location_url=location_url,
                             additional_collapsed_error_details=additional_collapsed_error_details,
                             additional_collapsed_error_details_header=additional_collapsed_error_details_header,
+                            report_url=report_url,
+                            max_error_lines=max_error_lines,
                         )
                     )
                     already_reported_issue_numbers.add(issue.info["number"])
@@ -713,6 +825,8 @@ def annotate_logged_errors(
                                 location_url=location_url,
                                 additional_collapsed_error_details=additional_collapsed_error_details,
                                 additional_collapsed_error_details_header=additional_collapsed_error_details_header,
+                                report_url=report_url,
+                                max_error_lines=max_error_lines,
                             )
                         )
                         already_reported_issue_numbers.add(issue.info["number"])
@@ -728,6 +842,8 @@ def annotate_logged_errors(
                         internal_error_type="UNKNOWN ERROR",
                         additional_collapsed_error_details=additional_collapsed_error_details,
                         additional_collapsed_error_details_header=additional_collapsed_error_details_header,
+                        report_url=report_url,
+                        max_error_lines=max_error_lines,
                     )
                 )
 
@@ -742,13 +858,22 @@ def annotate_logged_errors(
                         break
                 else:
                     location: str = error.file
-                    location_url = None
+                    # The job's own log is not an artifact.
+                    location_url = f"#{job}" if location == "buildkite.log" else None
 
+                message = error.match.decode("utf-8", errors="replace")
+                report_url = None
+                # A link in the code block that shows the message is not
+                # clickable, so the report of an Antithesis failure moves out.
+                if block := ANTITHESIS_FAILURE_RE.fullmatch(message):
+                    message, report_url = block["body"], block["report"]
                 handle_error(
-                    error.match.decode("utf-8", errors="replace"),
+                    message,
                     None,
                     location,
                     location_url,
+                    report_url=report_url,
+                    max_error_lines=error.max_lines,
                 )
             elif isinstance(error, JunitError):
                 if "in Code Coverage" in error.text or "covered" in error.message:
@@ -932,8 +1057,62 @@ def _get_errors_from_log_file(
         error_logs.extend(
             _collect_service_panics_in_logs(data, log_file_name, start_position)
         )
+        if log_file_name == "buildkite.log":
+            log = data[start_position:].decode(errors="replace")
+            error_logs.extend(_collect_failures_in_buildkite_log(log))
 
     return error_logs
+
+
+def _collect_failures_in_buildkite_log(log: str) -> list[ErrorLog]:
+    """Returns the innermost failed commands, else the failed tests, else the
+    compiler errors."""
+    lines = log.splitlines()
+    headings: dict[str, int] = {}
+    blocks: list[tuple[int, int, str]] = []
+    for i, line in enumerate(lines):
+        if failed := FAILED_COMMAND_RE.match(line):
+            if failed[1] in headings:
+                blocks.append((headings[failed[1]], i, failed[1]))
+        elif heading := COMMAND_HEADING_RE.match(line):
+            headings[heading[1]] = i
+
+    def output(block: tuple[int, int, str]) -> str:
+        start, end, _ = block
+        return "\n".join(l for l in lines[start + 1 : end] if l != "^^^ +++")
+
+    def inside(a: tuple[int, int, str], b: tuple[int, int, str]) -> bool:
+        return b[0] < a[0] and a[1] < b[1]
+
+    def failure(text: str, location: str) -> ErrorLog:
+        text = text.strip("\n")
+        # A ci-regexp like `A.*B` takes 10 s on 1 MB of output that repeats A.
+        if len(text) > 100_000:
+            text = f"{text[:50_000]}\n[...]\n{text[-50_000:]}"
+        return ErrorLog(text.encode(), location, max_lines=20)
+
+    blocks.sort()
+    failures = []
+    for block in blocks:
+        if any(inside(b, block) for b in blocks):
+            continue
+        # The failed commands around `block`, outermost first, then `block`.
+        chain = [b for b in blocks if inside(block, b)] + [block]
+        text = output(block)
+        # A check like check-slack-links.sh prints what is wrong, then runs
+        # `try false`.
+        if not text.strip() and len(chain) > 1:
+            text = output(chain[-2])
+        location = " › ".join(f"`{name}`" for _, _, name in chain)
+        failures.append(failure(text, location))
+    if failures:
+        return failures
+    # Test failures go first: a doctest that fails to compile prints its
+    # compiler errors inside its test output.
+    for pattern in (TEST_FAILURE_RE, COMPILER_ERROR_RE):
+        if errors := [failure(m[0], "buildkite.log") for m in pattern.finditer(log)]:
+            return errors
+    return []
 
 
 def _collect_errors_in_logs(
@@ -943,7 +1122,8 @@ def _collect_errors_in_logs(
 
     for match in ERROR_RE.finditer(data, start_position):
         error = match.group(0)
-        if IGNORE_RE.search(error):
+        # A failing Antithesis property is a failure whatever its details say.
+        if IGNORE_RE.search(error) and not error.startswith(b"---------- ANTITHESIS"):
             continue
         label = os.getenv("BUILDKITE_LABEL")
         if (
@@ -1022,6 +1202,21 @@ def crop_text(text: str | None, max_length: int = 10_000) -> str:
         text = text[:max_length] + " [...]"
 
     return text
+
+
+def fit_regression_table(table: str, budget: int) -> str:
+    """Keep complete regression rows within the annotation's remaining byte budget."""
+    data = table.encode()
+    if len(data) <= budget:
+        return table
+    row_count = len(data.splitlines()) - 2
+    notice = f"{row_count} regression rows omitted."
+    # Reserve room for the omission notice before taking the last complete line.
+    prefix = data[: max(0, budget - len(notice) - 2)].rpartition(b"\n")[0]
+    shown = max(0, prefix.count(b"\n") - 1)
+    if not shown:
+        return notice
+    return f"{prefix.decode()}\n\n{row_count - shown} regression rows omitted."
 
 
 def sanitize_text(text: str, max_length: int = 4_000) -> str:
@@ -1186,7 +1381,29 @@ def _get_failures_on_main_from_buildkite(
     )
 
 
-def get_job_state() -> str:
+def job_was_canceled() -> bool:
+    if ui.env_is_truthy("BUILDKITE_JOB_CANCELLED"):
+        return True
+
+    if os.getenv("BUILDKITE_AGENT_JOB_API_SOCKET"):
+        try:
+            result = subprocess.run(
+                [
+                    "buildkite-agent",
+                    "env",
+                    "get",
+                    "--format=plain",
+                    "BUILDKITE_JOB_CANCELLED",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=5,
+            )
+            if result.returncode == 0 and result.stdout.strip() == "true":
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
     pipeline_slug = os.getenv("BUILDKITE_PIPELINE_SLUG")
     build_number = os.getenv("BUILDKITE_BUILD_NUMBER")
     job_id = os.getenv("BUILDKITE_JOB_ID")
@@ -1194,8 +1411,25 @@ def get_job_state() -> str:
     build = generic_api.get(url, {})
     for job in build["jobs"]:
         if job["id"] == job_id:
-            return job["state"]
+            return job["state"] in ("canceling", "canceled")
     raise ValueError("Job not found")
+
+
+def write_buildkite_log(until: str) -> str:
+    log = ""
+    # The agent uploads the log in chunks, so `until` can take a moment to show.
+    for _ in range(30):
+        log = logs_api.download_log(
+            os.environ["BUILDKITE_PIPELINE_SLUG"],
+            int(os.environ["BUILDKITE_BUILD_NUMBER"]),
+            os.environ["BUILDKITE_JOB_ID"],
+        )
+        if until in log:
+            break
+        time.sleep(2)
+    with open("buildkite.log", "w") as f:
+        f.write(log.rsplit(until, 1)[0])
+    return "buildkite.log"
 
 
 def get_suite_name(include_retry_info: bool = True) -> str:

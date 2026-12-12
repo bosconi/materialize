@@ -8,15 +8,22 @@
 # by the Apache License, Version 2.0.
 
 import json
+from importlib import import_module
 from pathlib import Path
+from unittest.mock import Mock
 
+import pytest
+
+from materialize import MZ_ROOT
 from materialize.cargo_bench.compare import (
     Verdict,
     compare,
     confirm,
+    failure_details,
     format_duration,
     render_markdown,
 )
+from materialize.cargo_bench.targets import BenchTarget, BuiltBench
 
 
 def _estimate(point: float, lower: float, upper: float) -> dict:
@@ -105,8 +112,8 @@ def test_new_benchmark_has_no_ancestor_fields(tmp_path: Path) -> None:
     [result] = compare(tmp_path, threshold=0.10).results
 
     assert result.verdict == Verdict.NEW
-    assert result.current_mean_ns == 50.0
-    assert result.ancestor_mean_ns is None
+    assert result.current_mean == 50.0
+    assert result.ancestor_mean is None
     assert result.change_mean is None
 
 
@@ -117,7 +124,7 @@ def test_missing_change_with_ancestor_warns_and_is_new(tmp_path: Path) -> None:
 
     [result] = report.results
     assert result.verdict == Verdict.NEW
-    assert result.ancestor_mean_ns == 40.0
+    assert result.ancestor_mean == 40.0
     assert len(report.warnings) == 1
     assert "m" in report.warnings[0]
 
@@ -148,6 +155,61 @@ def test_no_regressions(tmp_path: Path) -> None:
     assert not compare(tmp_path, threshold=0.10).has_regressions
 
 
+def test_current_first_confirmation_uses_current_over_ancestor(tmp_path: Path) -> None:
+    # Criterion timed current first (125) and reported ancestor (100) relative to it.
+    _bench(tmp_path, "id", "id", 100, 125, (-0.20, -0.25, -0.10))
+    (tmp_path / "id/ancestor").rename(tmp_path / "id/current")
+    _write(tmp_path / "id/current/benchmark.json", {"full_id": "id"})
+    [result] = compare(tmp_path, 0.10, current_first=True).results
+
+    assert (result.current_mean, result.ancestor_mean) == (125, 100)
+    assert result.change_mean == pytest.approx(0.25)
+    assert result.change_lower == pytest.approx(1 / 9)
+    assert result.change_upper == pytest.approx(1 / 3)
+    assert result.verdict == Verdict.REGRESSION
+
+
+def test_regression_reruns_current_first(monkeypatch, tmp_path):
+    monkeypatch.syspath_prepend(str(MZ_ROOT / "test"))
+    runner = import_module("cargo-bench.mzcompose")
+    target = BenchTarget("pkg", "bench", ())
+    ancestor, head = [
+        BuiltBench("pkg", "bench", tmp_path / side, tmp_path)
+        for side in ("ancestor", "current")
+    ]
+    _bench(tmp_path, "id", "id", 125, 100, (0.25, 0.21, 0.29))
+    monkeypatch.setattr(runner, "compare", Mock(return_value=compare(tmp_path, 0.10)))
+    monkeypatch.setattr(runner, "cargo_bench_dir", lambda: tmp_path)
+    monkeypatch.setattr(runner, "loaded_image_digest", lambda *_: None)
+    measure = Mock(side_effect=[None, None, 17, None])
+    monkeypatch.setattr(runner, "run_bench", measure)
+    _, current_failures, _, _ = runner.run_benches(
+        [head], [ancestor], [target], [target], {}, tmp_path, 0.10
+    )
+    assert [(c.args[0], c.args[1][-2:]) for c in measure.call_args_list] == [
+        (ancestor, ["--save-baseline", "ancestor"]),
+        (head, ["--baseline-lenient", "ancestor"]),
+        (head, ["--save-baseline", "current"]),
+        (ancestor, ["--baseline-lenient", "current"]),
+    ]
+    assert current_failures == [runner.TargetFailure(target, 17)]
+
+
+def test_ancestor_without_raw_csv_measured_wall_time(tmp_path: Path) -> None:
+    _bench(tmp_path, "w", "w", 2.5e7, 2.0e6, (11.5, 11.4, 11.6))
+    (tmp_path / "w" / "new" / "raw.csv").write_text(
+        "group,function,value,throughput_num,throughput_type,sample_measured_value,unit,iteration_count\n"
+        "w,,,,,1.0,instructions,1\n"
+    )
+
+    report = compare(tmp_path, threshold=0.10)
+
+    assert [r.verdict for r in report.results] == [Verdict.NEW]
+    assert report.warnings == [
+        "w: ancestor measured ns, current instructions, treating as new"
+    ]
+
+
 def test_format_duration() -> None:
     assert format_duration(999.4) == "999.40 ns"
     assert format_duration(1_500.0) == "1.50 µs"
@@ -172,6 +234,17 @@ def test_render_markdown(tmp_path: Path) -> None:
         "| g/regressed | 100.00 ns | 120.00 ns | +20.0% | [+15.0%, +25.0%] |  | **regression** |"
     )
     assert lines[3] == "| g/brand_new |  | 50.00 ns |  |  |  | new |"
+
+
+def test_target_failure_keeps_regression_table(tmp_path: Path) -> None:
+    _bench(tmp_path, "slow", "slow", 125, 100, (0.25, 0.21, 0.29))
+    _bench(tmp_path, "new", "added", 50)
+    report = compare(tmp_path, 0.10)
+    target, regression, closure = failure_details(report, 1, ["pkg"])
+    assert "1 bench target" in target.message
+    assert regression.message == "benchmark regressions: slow"
+    assert regression.details == "\n".join(render_markdown(report).splitlines()[:3])
+    assert "pkg" in closure.message
 
 
 def test_confirm_keeps_regression_the_rerun_reproduces(tmp_path: Path) -> None:

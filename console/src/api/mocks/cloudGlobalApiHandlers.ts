@@ -10,34 +10,34 @@
 import { http, HttpResponse } from "msw";
 
 import {
+  AvailableRegion,
+  AvailableRegions,
+  ByocStack,
+  ByocStacks,
   CreditBlock,
   DailyCostBreakdown,
   Invoice,
   Organization,
-  Region,
-  Regions,
 } from "~/api/cloudGlobalApi";
 
 export const buildCloudRegionsReponse = (
   options: {
-    regions?: Region[];
+    regions?: AvailableRegion[];
     status?: number;
   } = {},
 ) =>
   http.get("*/api/cloud-regions", () => {
-    const response: Regions = {
+    const response: AvailableRegions = {
       data: options.regions ?? [
         {
           id: "aws/eu-west-1",
           name: "eu-west-1",
           cloudProvider: "aws",
-          url: "https://api.eu-west-1.aws.test.cloud.materialize.com",
         },
         {
           id: "aws/us-east-1",
           name: "us-east-1",
           cloudProvider: "aws",
-          url: "https://api.us-east-1.aws.test.cloud.materialize.com",
         },
       ],
     };
@@ -96,5 +96,62 @@ export const buildCloudOrganizationsResponse = (
     }
     return HttpResponse.json(payload, { status: options.status ?? 200 });
   });
+
+export const buildByocStack = (
+  overrides: Partial<ByocStack> = {},
+): ByocStack => ({
+  name: "byoc-1",
+  displayName: "Analytics",
+  phase: "Applying",
+  region: "us-central1",
+  namePrefix: "analytics",
+  cloud: { gcp: { projectId: "analytics-byoc", awaitingGrant: true } },
+  deploymentMode: "Byoc",
+  createdAt: new Date().toISOString(),
+  externalId: "4f8e2c1a-9b3d-4e6f-8a2b-1c3d5e7f9a0b",
+  ...overrides,
+});
+
+export const buildByocStacksResponse = (
+  options: { stacks?: ByocStack[]; status?: number } = {},
+) =>
+  http.get("*/api/stack", () => {
+    const response: ByocStacks = {
+      data: options.stacks ?? [],
+      nextCursor: null,
+    };
+    return HttpResponse.json(response, { status: options.status ?? 200 });
+  });
+
+export const buildByocStackResponse = (
+  options: { payload?: ByocStack; status?: number } = {},
+) =>
+  http.get("*/api/stack/:name", () =>
+    HttpResponse.json(options.payload ?? buildByocStack(), {
+      status: options.status ?? 200,
+    }),
+  );
+
+export const buildCreateByocStackResponse = (
+  options: { payload?: ByocStack; status?: number } = {},
+) =>
+  http.post("*/api/stack", () =>
+    HttpResponse.json(options.payload ?? buildByocStack(), {
+      status: options.status ?? 201,
+    }),
+  );
+
+export const buildGrantByocStackResponse = (
+  options: { payload?: ByocStack; status?: number } = {},
+) =>
+  http.post("*/api/stack/:name/grant", () =>
+    HttpResponse.json(
+      options.payload ??
+        buildByocStack({
+          cloud: { gcp: { projectId: "analytics-byoc", awaitingGrant: false } },
+        }),
+      { status: options.status ?? 200 },
+    ),
+  );
 
 export default [buildCloudRegionsReponse(), buildCloudOrganizationsResponse()];

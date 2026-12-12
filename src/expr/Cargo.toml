@@ -34,7 +34,6 @@ dec.workspace = true
 derivative.workspace = true
 encoding.workspace = true
 enum-iterator.workspace = true
-fallible-iterator.workspace = true
 hex.workspace = true
 hmac.workspace = true
 itertools.workspace = true
@@ -69,6 +68,7 @@ aws-lc-rs.workspace = true
 tracing.workspace = true
 uncased.workspace = true
 unicode-normalization.workspace = true
+url.workspace = true
 uuid = { workspace = true, features = ["v5"] }
 proptest = { workspace = true, optional = true }
 proptest-derive = { workspace = true, optional = true }
@@ -76,10 +76,10 @@ smallvec.workspace = true
 
 [dev-dependencies]
 bincode.workspace = true
-criterion.workspace = true
 datadriven.workspace = true
 insta.workspace = true
 mz-alloc-default = { path = "../alloc-default" }
+mz-bench-util = { path = "../bench-util" }
 mz-expr = { path = ".", features = ["func-registry", "proptest"] }
 mz-expr-derive-impl = { path = "../expr-derive-impl", features = ["test"] }
 mz-expr-parser = { path = "../expr-parser" }

@@ -52,8 +52,8 @@ use mz_expr::func::variadic::{
 };
 use mz_expr::virtual_syntax::AlgExcept;
 use mz_expr::{
-    Eval, Id, LetRecLimit, LocalId, MapFilterProject, MirScalarExpr, REPEAT_ROW_NAME,
-    RowSetFinishing, TableFunc, func as expr_func,
+    Id, LetRecLimit, LocalId, MapFilterProject, MirScalarExpr, REPEAT_ROW_NAME, RowSetFinishing,
+    TableFunc, func as expr_func,
 };
 use mz_ore::collections::CollectionExt;
 use mz_ore::error::ErrorExt;
@@ -904,17 +904,15 @@ fn handle_mutation_using_clause(
         let mut expr = plan_expr(ecx, &expr)?.type_as(ecx, &SqlScalarType::Bool)?;
 
         // Rewrite all column referring to the `FROM` section of `joined` (i.e.
-        // those to the right of `using_rel_expr`) to instead be correlated to
-        // the outer relation, i.e. `get`.
+        // those to the right of `using_rel_expr`), including those inside
+        // subqueries, to instead be correlated to the outer relation, i.e.
+        // `get`.
         let using_rel_arity = qcx.relation_type(&using_rel_expr).arity();
-        // local import to not get confused with `mz_sql_parser::ast::visit::Visit`
-        use mz_expr::visit::Visit;
-        expr.visit_mut_post(&mut |e| {
-            if let HirScalarExpr::Column(c, _name) = e {
-                if c.column >= using_rel_arity {
-                    c.level += 1;
-                    c.column -= using_rel_arity;
-                };
+        #[allow(deprecated)]
+        expr.visit_columns_mut(0, &mut |depth, c| {
+            if c.level == depth && c.column >= using_rel_arity {
+                c.level += 1;
+                c.column -= using_rel_arity;
             }
         });
 
@@ -1185,6 +1183,24 @@ pub fn plan_webhook_validate_using(
             scalar_type,
             nullable: false,
         });
+        // A stored source naming one of these panics at boot, which re-plans
+        // user sources before them (`sort_item_updates`). Other non-secrets
+        // stay accepted, since stored sources using them boot today and
+        // rejecting them would make those panic instead.
+        if let ResolvedItemName::Item { id, .. } = &secret
+            && id.is_user()
+            && matches!(
+                scx.catalog.get_item(id).item_type(),
+                CatalogItemType::Table
+                    | CatalogItemType::View
+                    | CatalogItemType::MaterializedView
+                    | CatalogItemType::Index
+                    | CatalogItemType::Sink
+                    | CatalogItemType::MetricSink
+            )
+        {
+            return Err(PlanError::InvalidSecret(Box::new(secret)));
+        }
         let ResolvedItemName::Item {
             id,
             full_name: FullItemName { item, .. },
@@ -1301,7 +1317,7 @@ pub fn plan_params<'a>(
             ));
         }
         let ex = ex.lower_uncorrelated(scx.catalog.system_vars())?;
-        let evaled = ex.eval(&[], temp_storage)?;
+        let evaled = ex.eval_constant_foldable(temp_storage)?;
         packer.push(evaled);
         actual_types.push(actual_ty);
     }
@@ -1448,7 +1464,7 @@ fn plan_query_inner(qcx: &mut QueryContext, q: &Query<Aug>) -> Result<PlannedQue
                 // TODO: Don't use ? on eval, but instead wrap the error and add the information
                 // that the error happened in a LIMIT clause, so that we have better error msg for
                 // something like `SELECT 5 LIMIT 'aaa'`.
-                match limit.eval(&[], &arena)? {
+                match limit.eval_constant_foldable(&arena)? {
                     d @ Datum::Int64(v) if v >= 0 => {
                         HirScalarExpr::literal(d, SqlScalarType::Int64)
                     }
@@ -2046,7 +2062,7 @@ fn plan_set_expr(
                 Ok((expr, scope))
             }
 
-            match stmt.clone() {
+            match stmt.as_ref().clone() {
                 ShowStatement::ShowColumns(stmt) => {
                     show::show_columns(qcx.scx, stmt)?.plan_hir(qcx)
                 }
@@ -3893,6 +3909,14 @@ fn plan_join(
         }
     }
     let (right, right_scope) = plan_table_factor(&right_qcx, &join.relation)?;
+    // Catches whole-row references such as `t1` in
+    // `t1 RIGHT JOIN LATERAL (SELECT t1)`, which `error_if_referenced` misses.
+    // Rejecting those during name resolution would also reject `pg_typeof(t1)`,
+    // which planning folds to a literal, so existing views using it would fail
+    // to replan at startup.
+    if !kind.can_be_correlated() && right.is_correlated() {
+        sql_bail!("the combining JOIN type must be INNER or LEFT for a LATERAL reference");
+    }
 
     let (expr, scope) = match constraint {
         JoinConstraint::On(expr) => {
@@ -5062,15 +5086,20 @@ fn plan_map_subquery(
     Ok(expr.into())
 }
 
+/// Reports whether `collation` is one Materialize supports in a `COLLATE`
+/// clause. Only `pg_catalog.default` is, which is a no-op.
+pub fn is_supported_collation(collation: &UnresolvedItemName) -> bool {
+    collation.0.len() == 2
+        && collation.0[0] == ident!(mz_repr::namespaces::PG_CATALOG_SCHEMA)
+        && collation.0[1] == ident!("default")
+}
+
 fn plan_collate(
     ecx: &ExprContext,
     expr: &Expr<Aug>,
     collation: &UnresolvedItemName,
 ) -> Result<CoercibleScalarExpr, PlanError> {
-    if collation.0.len() == 2
-        && collation.0[0] == ident!(mz_repr::namespaces::PG_CATALOG_SCHEMA)
-        && collation.0[1] == ident!("default")
-    {
+    if is_supported_collation(collation) {
         plan_expr(ecx, expr)
     } else {
         bail_unsupported!("COLLATE");
@@ -5147,7 +5176,7 @@ fn plan_array(
         }
     } else {
         let out = coerce_homogeneous_exprs(&ecx.with_name("ARRAY"), out, type_hint)?;
-        (ecx.scalar_type(&out[0]), out)
+        (union_scalar_types(ecx, &out)?, out)
     };
 
     // Arrays of `char` type are disallowed due to a known limitation:
@@ -5195,7 +5224,7 @@ fn plan_list(
             });
         }
         let out = coerce_homogeneous_exprs(&ecx.with_name("LIST"), out, type_hint)?;
-        (ecx.scalar_type(&out[0]).without_modifiers(), out)
+        (union_scalar_types(ecx, &out)?.without_modifiers(), out)
     };
 
     if matches!(elem_type, SqlScalarType::Char { .. }) {
@@ -5236,7 +5265,7 @@ fn plan_map(
             values.push(value);
         }
         let values = coerce_homogeneous_exprs(&ecx.with_name("MAP"), values, type_hint)?;
-        let value_type = ecx.scalar_type(&values[0]).without_modifiers();
+        let value_type = union_scalar_types(ecx, &values)?.without_modifiers();
         let out = itertools::interleave(keys, values).collect();
         (value_type, out)
     };
@@ -5301,6 +5330,19 @@ pub fn coerce_homogeneous_exprs(
         }
     }
     Ok(out)
+}
+
+/// Returns the least upper bound of the types of `exprs`, which
+/// [`coerce_homogeneous_exprs`] has already coerced to a common type.
+fn union_scalar_types(
+    ecx: &ExprContext,
+    exprs: &[HirScalarExpr],
+) -> Result<SqlScalarType, PlanError> {
+    let mut typ = ecx.scalar_type(&exprs[0]);
+    for expr in &exprs[1..] {
+        typ = typ.sql_union(&ecx.scalar_type(expr))?;
+    }
+    Ok(typ)
 }
 
 /// Creates a `ColumnOrder` from an `OrderByExpr` and column index.
@@ -5701,7 +5743,7 @@ fn plan_function<'a>(
                 }
             } else {
                 let (ignore_nulls, order_by_exprs, col_orders, window_frame, partition_by) =
-                    plan_window_function_common(ecx, &f.name, &f.over)?;
+                    plan_window_function_common(ecx, &f.name, f.over.as_deref())?;
 
                 // https://github.com/MaterializeInc/database-issues/issues/6720
                 match (&window_frame.start_bound, &window_frame.end_bound) {
@@ -5995,7 +6037,7 @@ fn plan_window_function_non_aggr<'a>(
     PlanError,
 > {
     let (ignore_nulls, order_by_exprs, col_orders, window_frame, partition) =
-        plan_window_function_common(ecx, name, over)?;
+        plan_window_function_common(ecx, name, over.as_deref())?;
 
     if *distinct {
         sql_bail!(
@@ -6037,7 +6079,7 @@ fn plan_window_function_non_aggr<'a>(
 fn plan_window_function_common(
     ecx: &ExprContext,
     name: &<Aug as AstInfo>::ItemName,
-    over: &Option<WindowSpec<Aug>>,
+    over: Option<&WindowSpec<Aug>>,
 ) -> Result<
     (
         bool,
@@ -6056,7 +6098,7 @@ fn plan_window_function_common(
         );
     }
 
-    let window_spec = match over.as_ref() {
+    let window_spec = match over {
         Some(over) => over,
         None => sql_bail!("window function {} requires an OVER clause", name),
     };

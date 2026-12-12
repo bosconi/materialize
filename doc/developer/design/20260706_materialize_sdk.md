@@ -1,4 +1,4 @@
-# Materialize SDK: correct `SUBSCRIBE` consumption and a framework for custom sinks
+# Materialize SDK: correct `SUBSCRIBE` consumption
 
 - Associated:
   - Product requirements: [Sink SDK PRD](https://app.notion.com/p/materialize/Sink-SDK-3dd13f48d37b8024985ce70b1d96e9cd) (PRD-85). Overlapping proposal: PRD-87 (`mzq`).
@@ -10,6 +10,34 @@
   - [database-issues#5182](https://github.com/MaterializeInc/database-issues/issues/5182): dataflow errors poison a subscribe.
   - [Durable subscriptions pattern](https://materialize.com/docs/transform-data/patterns/durable-subscriptions/): the manual protocol this SDK packages.
   - Prior art: [mz-sink-sdk](https://github.com/MaterializeIncLabs/mz-sink-sdk) and its private-preview [build your own sink](https://materialize.com/docs/export-data/build-your-own-sink/) guide (#38872), [mz-redis-sync](https://github.com/MaterializeIncLabs/mz-redis-sync), [novu-materialize-integration](https://github.com/MaterializeIncLabs/novu-materialize-integration), [mz-turbopuffer-sink](https://github.com/MaterializeInc/mz-turbopuffer-sink).
+
+## Scope update
+
+After review with the sources and sinks team, this design is narrowed to
+consuming `SUBSCRIBE` correctly, for live views and small syncs. The sink
+framework is parked. Every `SUBSCRIBE` result reaches the client through
+environmentd, merged into one stream per subscription
+(`absorb_subscribe_response` in `src/compute-client/src/service.rs`). Sinks
+built on `SUBSCRIBE` put their whole load on environmentd, which does not scale
+out with them.
+
+In scope are the protocol core, the Rust, Python, and Node packages for live
+subscriptions, the conformance vectors and the nightly end-to-end suite, and an
+example that keeps a Valkey hash equal to a view. The packages take a new
+snapshot on each reconnect and deliver at least once. The core also builds the
+statements and catalog checks for a resume, for consumers that store their own
+frontier. A resume covers one object. Multi-view subscriptions are parked.
+
+The intended use is a result of about 100 MiB or less. Each reconnect sends the
+whole snapshot through environmentd again, as one message held in memory there
+(see "Buffering limits"). The figure is guidance from the review, an order of
+magnitude under `max_result_size` (1 GB by default), not a measured limit.
+
+Parked are requirements R1 to R5 and R11, items 3 to 6 of "Testing", and the
+sections "Checkpoints and fencing", "Delivery guarantees", "Multi-view
+consistency", "Sink API", "Sink module", "turbopuffer sink", "Durable
+subscriptions", and "Appendix: turbopuffer sink". They stay as the record of
+that design.
 
 ## The Problem
 
@@ -185,13 +213,15 @@ this document adds.
 | R10 | Several languages with identical behavior, checked by machines | Design |
 | R11 | Sink authors can test without a live environment | Design |
 
-R4 is met in full by targets that can write the whole cut atomically, such as
-one Postgres transaction. A target with no transaction over the whole cut, such
-as turbopuffer, where only one write request is atomic, gets convergence: once
-the sink has caught up past every write any worker made, the target equals the
-cut at the committed frontier. Before that, readers can see part of a batch, and
-after a crash they can see state newer than the checkpoint (see "Appendix:
-turbopuffer sink").
+R1 to R5 and R11 are parked with the sink framework (see "Scope update").
+
+R1 and R4 are met in full by targets that can write the whole cut atomically,
+such as one Postgres transaction. A target with no transaction over the whole
+cut, such as turbopuffer, where only one write request is atomic, gets
+convergence: once the sink has caught up past every write any worker made, the
+target equals the cut at the committed frontier. Before that, readers can see
+part of a batch, and after a crash they can see state newer than the checkpoint
+(see "Appendix: turbopuffer sink").
 
 A user following the happy path cannot commit an unclosed timestamp, cannot
 get the `AS OF` arithmetic wrong, and cannot silently lose or duplicate updates
@@ -203,6 +233,8 @@ the same once the sink has caught up and stopped writing.
 
 ## Out of Scope
 
+- Sinks built on `SUBSCRIBE`, and the framework for writing them. See "Scope
+  update".
 - Rewriting subscribe internals. The server changes this program depends on are
   listed under "Materialize-side workstream".
 - Exactly-once side effects. No client can make an HTTP call exactly once, so
@@ -234,6 +266,9 @@ streams that never resume will accept any query.
 The Rust package comes first, with Python and Node to follow, and the first sink
 will be turbopuffer, written in Rust. The spec, conformance vectors, and an
 end-to-end suite will live in this repository and run in the nightlies.
+
+With the sink framework parked (see "Scope update"), the packages expose only
+`subscribe`, and a Valkey example takes the place of the turbopuffer sink.
 
 ### Naming
 
@@ -411,15 +446,16 @@ subscribe (R8).
 
 Durable consumption will use the same fetch loop, so a slow target write fills
 the client buffer, not `environmentd`. Once a number of events wait, each new
-batch is appended to the last batch waiting, up to a size per batch, so a
-target that takes minutes for one write, such as one that embeds text, gets
-fewer, larger batches instead of a full buffer. Snapshot chunks are never
-appended, and neither is anything to the batch that completes a snapshot. The
-buffer is bounded by bytes. When it is full, or the server retires the subscribe
-with `FellBehind`, the SDK will resume from the last commit with exponential
-backoff and report a metric. Each cycle restarts a dataflow, so a target that
-stays slower than the stream needs a larger buffer or a longer
-`commit_interval`.
+batch is appended to the last batch waiting, up to a size per batch, so a target
+that takes minutes for one write, such as one that embeds text, gets fewer,
+larger batches instead of a full buffer. Snapshot chunks are never appended, and
+neither is anything to the batch that completes a snapshot. The buffer is
+bounded by bytes. When it stays full for `max_consumer_wait`, the client fails
+with `ConsumerFellBehind`. When the server retires the subscribe
+(`SubscribeFellBehind`, `53200`), the client fails with `FellBehind`. After
+either, the SDK will resume from the last commit with exponential backoff and
+report a metric. Each cycle restarts a dataflow, so a target that stays slower
+than the stream needs a larger buffer or a longer `commit_interval`.
 
 The initial snapshot is one timestamp and can exceed client memory. It will
 arrive as chunks, followed by the batch that completes it and carries its
@@ -454,6 +490,8 @@ between refreshes, that `FETCH` keeps waiting, so the transport cancels it when
 it must stop sooner.
 
 ### Checkpoints and fencing
+
+*Parked. See "Scope update".*
 
 A checkpoint records the owner's epoch, a generation, the frontier, the
 subscriptions' fingerprints, and, while a snapshot is being written, its `AS
@@ -560,13 +598,17 @@ columns, and without the shard a reconnect would switch objects silently.
 
 ### Delivery guarantees
 
+*Parked. See "Scope update".*
+
 A sink's type decides its delivery guarantee (see "Sink API"). A `Transactional`
 sink commits the batch and the checkpoint together, so state is exactly once. A
 `NonTransactional` sink applies the batch first and commits the checkpoint
-after, so delivery is at least once. The SDK will provide an idempotency key
-built from the `sink_id`, `mz_timestamp`, the key columns, and an ordinal within
-the timestamp. An ordinal within the batch would break deduplication, because
-batch boundaries move across a resume.
+after, so delivery is at least once. When every write it makes is safe to
+repeat, as in the turbopuffer sink, its target still converges to the cut at the
+committed frontier once the sink has caught up (see "Success Criteria"). The SDK
+will provide an idempotency key built from the `sink_id`, `mz_timestamp`, the
+key columns, and an ordinal within the timestamp. An ordinal within the batch
+would break deduplication, because batch boundaries move across a resume.
 
 When delivery fails, a policy will return one of three results:
 
@@ -600,6 +642,11 @@ is logged by default, and logging the key can be turned on. The target's own
 error text can contain row data too, so it is not logged by default. A retried
 batch can reject the same row again, so the counter counts rejections, not
 distinct rows.
+
+`max_consumer_wait` will be how long the fetch loop waits for room in the client
+buffer before the stream fails with `ConsumerFellBehind`, 30 seconds by default.
+While it waits, the session sits idle in its transaction, so it must stay below
+`idle_in_transaction_session_timeout`, two minutes by default.
 
 `commit_interval` will be the minimum time between commits, for targets that
 prefer fewer, larger writes. `max_commit_bytes` will be a soft bound on one
@@ -729,7 +776,8 @@ It takes its retention and refresh schedule from the replacement object, though
 (`MaterializedView::apply_replacement` in `src/catalog/src/memory/objects.rs`).
 A replacement created without `RETAIN HISTORY` drops the shard to the one-second
 default. So the SDK will re-run the retention-margin check after it sees a new
-catalog id, and deploy tooling has to carry `RETAIN HISTORY` onto the
+catalog id. Until deploy tooling carries `RETAIN HISTORY` onto the replacement,
+which deferred question 3 asks about, that check can stop the sink after a
 replacement. After a successful resume, the SDK will store the new catalog id in
 the checkpoint, so later resumes compare against it.
 
@@ -743,6 +791,8 @@ On a signal, the SDK will finish the in-flight batch, commit, close the cursor,
 and disconnect.
 
 ### Multi-view consistency
+
+*Parked. See "Scope update".*
 
 A multi-view subscription (R4) will release changes only up to the minimum
 frontier across its members, so every released moment is a consistent cut
@@ -823,7 +873,8 @@ itself, so the spread between `t_i` values does not arise.
 | `Transient` | no SQLSTATE (a lost connection, or a TLS or name-resolution failure), `08000`, `08001`, `08003`, `08004`, `08006`, `25P03` | reconnect through the connection factory and resume, within the retry budget, then stall |
 | `CredentialsExpired` | `28000` | one reconnect through the connection factory, then `Fatal` |
 | `Canceled` | `57014` (a cancel or a timeout) | stop |
-| `FellBehind` | `53200` | resume from the last commit with backoff, report a metric |
+| `FellBehind` | `53200`, the server retiring the subscribe with `SubscribeFellBehind` | resume from the last commit with backoff, report a metric |
+| `ConsumerFellBehind` | the client buffer staying full for `max_consumer_wait`, because the consumer or a sink call is slower than the stream | resume from the last commit with backoff, report a metric |
 | `ResultTooLarge` | `XX000` plus the "result exceeds max size" message, from `environmentd` or a replica | stop with remedy |
 | `HistoryLost` | `22000` plus the timestamp-selection message, after the index re-check | history-loss policy |
 | `ObjectDropped` | `42704` | see "Object identity" |
@@ -885,6 +936,8 @@ natural transport for browsers and functions. The protocol core is
 transport-agnostic, so adding it later will not change the model.
 
 ### Sink API
+
+*Parked. See "Scope update".*
 
 Every sink will implement one API, and the SDK will call it the same way for
 every target. The SDK drives everything else: fetching, snapshot, resume,
@@ -1010,16 +1063,18 @@ Each call guarantees the SDK:
   generation older than the one given. It can run again with the same
   generations, after a retry or a restart, and must change nothing more then. It
   runs between writes, so a long sweep delays the next write. Fetching continues
-  into the bounded buffer meanwhile, and a sweep that outlasts the buffer ends
-  the stream with `ConsumerFellBehind`. A sink with much to delete commits its
-  deletes in parts, so each attempt keeps the progress of the one before. Until
-  it returns, readers can still see such rows, for example keys deleted before
-  the snapshot's `AS OF`. A sink whose readers must never see them hides older
-  generations in the write that completes the snapshot. A sink that switched
-  readers to a new incarnation in that write, or that has no keyed state, does
-  nothing here.
+  into the bounded buffer meanwhile, and a sweep that keeps the buffer full for
+  `max_consumer_wait` ends the stream with `ConsumerFellBehind`. A sink with
+  much to delete commits its deletes in parts, so each attempt keeps the
+  progress of the one before. Until it returns, readers can still see such rows,
+  for example keys deleted before the snapshot's `AS OF`. A sink whose readers
+  must never see them hides older generations in the write that completes the
+  snapshot. A sink that switched readers to a new incarnation in that write, or
+  that has no keyed state, does nothing here.
 
 ### Sink module
+
+*Parked. See "Scope update".*
 
 Keyed-state targets (caches, search indexes, tables) will read the upsert
 envelope. How they re-snapshot depends on whether the target commits data and
@@ -1034,14 +1089,16 @@ appear at once makes the new generation visible, and hides the older ones, in
 the write that completes the snapshot (see "Sink API").
 
 The generation is a counter stored in the checkpoint, raised by a conditional
-commit before each re-snapshot attempt starts, and writes after the snapshot
-carry it too. A snapshot's `AS OF` cannot serve as the generation, because a
-retry can pick the same `AS OF` and a new object after a swap can have an older
-one. With a counter, a re-snapshot that crashed and was retried never reuses a
-generation, and keys only the failed attempt wrote are swept. A target with
-transactions never continues a crashed snapshot. Every attempt takes a new
-generation. That removes keys deleted while the sink was offline, which a plain
-re-snapshot leaves behind.
+commit before each new snapshot starts, and writes after the snapshot carry it
+too. A snapshot's `AS OF` cannot serve as the generation, because a retry can
+pick the same `AS OF` and a new object after a swap can have an older one. With
+a counter, a generation never names two snapshots. A target with transactions
+never continues a crashed snapshot, so every attempt is a new snapshot under a
+new generation, and keys only a failed attempt wrote are swept. That also
+removes keys deleted while the sink was offline, which a plain re-snapshot
+leaves behind. A target without transactions may continue a crashed attempt at
+the same `AS OF`, which keeps its generation (see "Appendix: turbopuffer
+sink"). Any other retry starts a new snapshot.
 
 A target without such a transaction will re-snapshot into a new incarnation, a
 fresh namespace, keyspace, or table, and switch readers when the snapshot
@@ -1119,11 +1176,15 @@ later retraction.
 
 ### turbopuffer sink
 
+*Parked. See "Scope update".*
+
 The first sink keeps turbopuffer namespaces equal to views. It is one sink that
 meets the Sink API, and nothing in the SDK depends on it. Its design is in
 "Appendix: turbopuffer sink".
 
 ### Durable subscriptions
+
+*Parked. See "Scope update".*
 
 Durable subscriptions (#38468) give the server a per-consumer hold advanced by
 `ACKNOWLEDGE`, with a wall-clock deadline (`ACKNOWLEDGE WITHIN`) in place of a
@@ -1189,7 +1250,7 @@ The options, from least to most shared:
   conformance suite.
 
 The SDK will use C. The prototype Rust package is already most of this protocol
-core: its decoder, release engine, multi-view engine, statements, and
+core: its decoder, release engine, checkpoints, statements, and
 classification are pure, and only the transport does I/O. A gives every
 language its own copy of the state machine, and the prototypes already show the
 drift that follows (text values in Rust, native values in Python). B removes
@@ -1263,10 +1324,13 @@ misc/materialize-sdk/
   core/          protocol core (Rust library)
   spec/          behavior spec, versioned
   conformance/   vectors, shared by every package
+  schema/        JSON Schemas of the values the core hands to the packages
+  codegen/       generates the schemas and each package's types from the core
   python/        package: PyO3 binding, psycopg transport, sinks
   node/          package: WebAssembly build, node-postgres transport, sinks
   rust/          package: protocol core directly, tokio-postgres transport, sinks
-  test/          mzcompose end-to-end suite, run in the nightlies
+  turbopuffer/   the turbopuffer sink
+test/materialize-sdk/  mzcompose end-to-end suite, run in the nightlies
 ```
 
 The SDK will start in its own Cargo workspace under `misc/`, outside the
@@ -1295,12 +1359,13 @@ clear error. The nightlies define which Materialize versions a release supports.
 
 ## Testing
 
-The conformance suite is the contract, whatever the generation strategy.
+The conformance suite is the contract, whatever the generation strategy. Items
+3 to 6 are parked with the sink framework (see "Scope update").
 
 1. Conformance vectors: language-agnostic JSON files, each with inputs and
-   expected outputs for one function (decode, batch release, multi-view release,
-   checkpoint encoding and fencing, statement SQL, and error classification
-   from SQLSTATE and message). The protocol core will run them natively, and
+   expected outputs for one function (decode, batch release, latest change per
+   key, statement SQL, error classification from SQLSTATE and message, object
+   identity, and catalog checks). The protocol core will run them natively, and
    each package will run them through its binding.
 2. End-to-end suite: the spec, vectors, and end-to-end suite will live in this
    repository and run in the nightly pipeline against `main` through mzcompose.
@@ -1402,6 +1467,8 @@ The server-side buffering bound (#37905) has landed and needs no further work.
 
 ## Minimal Viable Prototype
 
+*The turbopuffer sink and the sink items below are parked. See "Scope update".*
+
 The prototype will be the protocol core extracted from the Rust prototype, the
 Rust package on top of it, and the turbopuffer sink, written in Rust, running
 against the internal context graph. Python and Node packages are stretch goals
@@ -1409,8 +1476,8 @@ for the same period. It tests three of the riskiest claims:
 
 - that a protocol core with no I/O carries a full SDK and a real sink with only
   a thin transport around it,
-- that tombstones and conditional writes give each turbopuffer namespace
-  exactly-once state under random kills and a stale worker,
+- that tombstones and conditional writes make each turbopuffer namespace
+  converge to the committed cut under random kills and a stale worker,
 - that the nightly end-to-end suite catches server changes that break the SDK.
 
 A Python or Node package, if it lands in the same period, also tests that the
@@ -1421,6 +1488,11 @@ The prototype leaves these parts of the design for after it.
 
 In the SDK:
 
+- multi-view subscriptions, and the `Generations` argument of
+  `sweep_generations` they need, where the prototype passes one `u64`,
+- the local file checkpoint store, beside the Materialize table store,
+- dropping a `Superseded` write, where the prototype stops,
+- stopping on a signal, and metrics,
 - a connection factory, to renew expired credentials,
 - the skip and dead-letter delivery policies, and the history-loss policies,
 - merging the batches of one `commit_interval`, and `max_commit_bytes`,
@@ -1438,24 +1510,12 @@ In the turbopuffer sink:
 
 ## Delivery plan
 
-October: the prototype above, with the end-to-end suite in the nightlies, and
-the Python and Node packages as stretch goals. Exit criteria are a passing
-convergence test, passing fencing and lost-response tests, and every typed
-error reproduced in the end-to-end suite.
+By the end of December: the protocol core and the Rust, Python, and Node
+packages for live subscriptions, the conformance vectors and the nightly
+end-to-end suite, and the Valkey example, as a beta.
 
-November and December: the Python and Node packages if they did not land in
-October, durable subscriptions as they land, and a Postgres reference sink. The
-turbopuffer sink exercises only the path for targets without transactions, so
-Postgres is the sink that proves the transactional path: data and checkpoint in
-one transaction, the expected-checkpoint check, and re-snapshot in place. MySQL
-follows by demand.
-
-GA requires dedicated SQLSTATEs released, the client docs rewritten on the SDK,
-every published language passing the same vectors and end-to-end suite, the
-Postgres sink passing the convergence and lost-response tests, upsert key
-validation (workstream item 10) or a duplicate-key check in each keyed sink, and
-an answer to snapshot size: either server-side chunking, or a documented
-per-sink size limit with sizing guidance for environments that run many sinks.
+The sink framework, durable subscriptions, and the Postgres and turbopuffer
+sinks wait for a new decision on sinks.
 
 ## Future work
 
@@ -1652,9 +1712,18 @@ October work, because the doc picks a safe default for each.
     DevEx, with review, before the sweep option ships. Should a sink that
     stores its own checkpoint read it during a long write and return `Fenced`,
     through a check the SDK provides because the text is opaque, or should the
-    SDK run those reads?
+    SDK run those reads? The prototype has no sweep, so it sets no G. Its
+    turbopuffer sink rereads its checkpoint before a batch once 20 seconds have
+    passed since its last read, and stops once a newer worker has retired its
+    snapshot's incarnation. That covers a long snapshot, but not one write
+    that runs long, nor a fenced worker outside a snapshot. Because the reads
+    come only between batches, the gap between two of them also grows with
+    the length of a batch write, so the sweep needs a different mechanism to
+    bound it by a quarter of G.
 
 ## Appendix: turbopuffer sink
+
+*Parked. See "Scope update".*
 
 The first sink will keep turbopuffer namespaces equal to views. It answers the
 search-index use case and will run against our internal context graph, which
@@ -1698,9 +1767,9 @@ Before each request, the sink will net its changes to the latest change per key,
 because a batch spans timestamps and turbopuffer rejects a request that names
 one id twice. The conditions only ever let a newer timestamp win, so dropping
 the older change from a request is safe. While tombstones are kept, every write
-is then safe to repeat and ordered by timestamp. So each namespace reaches
-exactly-once state under at-least-once delivery, and a batch can be split across
-requests.
+is then safe to repeat and ordered by timestamp. So under at-least-once
+delivery, a replayed or stale write changes nothing, each namespace converges to
+the committed cut, and a batch can be split across requests.
 
 turbopuffer has no transaction around data and checkpoint, so the sink never
 re-snapshots in place. Tombstones only protect keys the namespace has seen: a
@@ -1724,13 +1793,14 @@ guarantee:
 - A fenced worker sends nothing later than G after it was fenced.
 - A checkpoint read lags by less than G.
 
-G has to exceed the retry budget, the request timeout, and the longest pause the
-deployment can see. The SDK cannot enforce the bound, because a process can
-pause between its last read of the checkpoint and a write, so the sink's docs
-will state it. A fenced worker learns of a take-over only from the checkpoint.
-So to help meet the bound, it has to read the checkpoint at least every quarter
-of G while it sends writes without a commit, such as during a snapshot or a long
-batch under throttling (deferred question 14).
+The design sets no value for G. Each deployment picks one, and it has to exceed
+the retry budget, the request timeout, and the longest pause the deployment can
+see. The SDK cannot enforce the bound, because a process can pause between its
+last read of the checkpoint and a write, so the sink's docs will state it. A
+fenced worker learns of a take-over only from the checkpoint. So to help meet
+the bound, it has to read the checkpoint at least every quarter of G while it
+sends writes without a commit, such as during a snapshot or a long batch under
+throttling (deferred question 14).
 
 Under that bound, the sweep removes a tombstone only when two things hold:
 

@@ -8,8 +8,10 @@
 // by the Apache License, Version 2.0.
 
 import { act, renderHook, waitFor } from "@testing-library/react";
+import { useAtomValue } from "jotai";
 import { http, HttpResponse } from "msw";
 
+import { buildRegionQueryKey } from "~/api/buildQueryKeySchema";
 import NetworkPolicyError from "~/api/materialize/NetworkPolicyError";
 import { buildCloudRegionsReponse } from "~/api/mocks/cloudGlobalApiHandlers";
 import {
@@ -22,13 +24,22 @@ import {
   badRequestHandler,
   successfulHealthCheckResponse,
 } from "~/api/mocks/materializeHandlers";
-import { getStore } from "~/jotai";
-import { createProviderWrapper } from "~/test/utils";
+import { getStore, resetStore } from "~/jotai";
+import {
+  createProviderWrapper,
+  defaultRegionId,
+  healthyEnvironment,
+  setFakeEnvironment,
+} from "~/test/utils";
+import { parseDbVersion } from "~/version/api";
 
 import server from "../api/mocks/server";
 import {
+  currentEnvironmentState,
+  currentRegionIdAtom,
   EnabledEnvironment,
   EnvironmentError,
+  environmentMeetsVersion,
   EnvironmentsWithHealth,
   environmentsWithHealth,
   fetchEnvironmentHealth,
@@ -57,6 +68,29 @@ const enabledStillBootingEnvironment: EnabledEnvironment = {
 describe("store/environments", () => {
   beforeEach(() => {
     server.use(buildCloudRegionsReponse());
+  });
+
+  describe("environmentMeetsVersion", () => {
+    const atVersion = (version: string): EnabledEnvironment => ({
+      ...enabledEnvironment,
+      status: {
+        health: "healthy",
+        version: parseDbVersion(`v${version} (abc123)`),
+        errors: [],
+      },
+    });
+
+    it.each([
+      ["null without an environment", undefined, null],
+      ["null for an environment that is not healthy", enabledEnvironment, null],
+      ["false below the version", atVersion("26.48.5"), false],
+      ["true for a dev build of the version", atVersion("26.49.0-dev.0"), true],
+      ["true above the version", atVersion("26.50.0"), true],
+    ])("is %s", (_name, environment, expected) => {
+      expect(environmentMeetsVersion(environment, "26.49.0-dev")).toBe(
+        expected,
+      );
+    });
   });
 
   describe("fetchEnvironmentHealth", () => {
@@ -166,7 +200,7 @@ describe("store/environments", () => {
     it("should return blocked if the environment returns an organization blocked response", async () => {
       server.use(
         http.post("*/api/sql", () => {
-          return new Promise<HttpResponse>((resolve) => {
+          return new Promise<Response>((resolve) => {
             return resolve(
               HttpResponse.json(
                 {
@@ -190,7 +224,7 @@ describe("store/environments", () => {
     it("should return blocked if the environment returns a network policy blocked response", async () => {
       server.use(
         http.post("*/api/sql", () => {
-          return new Promise<HttpResponse>((resolve) => {
+          return new Promise<Response>((resolve) => {
             return resolve(
               HttpResponse.json(
                 {
@@ -213,6 +247,53 @@ describe("store/environments", () => {
     });
   });
 
+  describe("currentRegionIdAtom", () => {
+    const healthyRegionQueryKey = [
+      {
+        scope: "scope",
+        regionId: defaultRegionId,
+        environmentVersion: "0.99.0",
+      },
+    ];
+
+    // A fresh store, so nothing has read the region before the assertions.
+    beforeEach(() => resetStore());
+
+    it("gives the first region query key the selected region and its version", async () => {
+      await setFakeEnvironment(
+        getStore().set,
+        defaultRegionId,
+        healthyEnvironment,
+      );
+
+      expect(buildRegionQueryKey("scope")).toEqual(healthyRegionQueryKey);
+    });
+
+    it("gives the first region query key the default region once it has loaded", async () => {
+      getStore().set(
+        environmentsWithHealth,
+        new Map([[defaultRegionId, healthyEnvironment]]),
+      );
+      await getStore().get(currentRegionIdAtom);
+
+      expect(buildRegionQueryKey("scope")).toEqual(healthyRegionQueryKey);
+    });
+
+    it("renders the current environment without suspending once a region is selected", async () => {
+      const wrapper = await createProviderWrapper({
+        initializeState: ({ set }) =>
+          setFakeEnvironment(set, defaultRegionId, healthyEnvironment),
+      });
+
+      const { result } = renderHook(
+        () => useAtomValue(currentEnvironmentState),
+        { wrapper },
+      );
+
+      expect(result.current).toEqual(healthyEnvironment);
+    });
+  });
+
   describe("usePollEnvironmentHealth", () => {
     beforeEach(async () => {
       Wrapper = await createProviderWrapper();
@@ -223,9 +304,16 @@ describe("store/environments", () => {
     it("correctly reports healthy environments", async () => {
       server.use(buildEnabledRegionReponse(), successfulHealthCheckResponse);
       const store = getStore();
-      renderHook(() => usePollEnvironmentHealth({ intervalMs: 5000 }), {
-        wrapper: Wrapper,
-      });
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 5000,
+            canAccessDatabase: true,
+          }),
+        {
+          wrapper: Wrapper,
+        },
+      );
       // wait for health check to run
       let environments: EnvironmentsWithHealth | undefined;
       await waitFor(
@@ -257,12 +345,46 @@ describe("store/environments", () => {
       );
     });
 
+    it("skips the region API for users without database access", async () => {
+      const regionRequest = vi.fn();
+      server.use(
+        http.get("*/api/region/*", () => {
+          regionRequest();
+          return HttpResponse.json({});
+        }),
+      );
+      const store = getStore();
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 5000,
+            canAccessDatabase: false,
+          }),
+        { wrapper: Wrapper },
+      );
+      await waitFor(() => {
+        expect(store.get(environmentsWithHealth)).toBeTruthy();
+      });
+      expect(store.get(environmentsWithHealth)?.get("aws/us-east-1")).toEqual({
+        state: "disabled",
+        errors: [],
+      });
+      expect(regionRequest).not.toHaveBeenCalled();
+    });
+
     it("correctly reports environments that are pending enablement as creating", async () => {
       server.use(buildPendingRegionResponse("enablement-pending"));
       const store = getStore();
-      renderHook(() => usePollEnvironmentHealth({ intervalMs: 5000 }), {
-        wrapper: Wrapper,
-      });
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 5000,
+            canAccessDatabase: true,
+          }),
+        {
+          wrapper: Wrapper,
+        },
+      );
       // wait for health check to run
       let environments: EnvironmentsWithHealth | undefined;
       await waitFor(() => {
@@ -284,9 +406,16 @@ describe("store/environments", () => {
     it("correctly reports environments that are pending deletion as disabled", async () => {
       server.use(buildPendingRegionResponse("deletion-pending"));
       const store = getStore();
-      renderHook(() => usePollEnvironmentHealth({ intervalMs: 5000 }), {
-        wrapper: await createProviderWrapper({ store }),
-      });
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 5000,
+            canAccessDatabase: true,
+          }),
+        {
+          wrapper: await createProviderWrapper({ store }),
+        },
+      );
       // wait for health check to run
       let environments: EnvironmentsWithHealth | undefined;
       await waitFor(() => {
@@ -308,9 +437,16 @@ describe("store/environments", () => {
     it("correctly reports soft deleted environments as disabled", async () => {
       server.use(buildPendingRegionResponse("soft-deleted"));
       const store = getStore();
-      renderHook(() => usePollEnvironmentHealth({ intervalMs: 5000 }), {
-        wrapper: Wrapper,
-      });
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 5000,
+            canAccessDatabase: true,
+          }),
+        {
+          wrapper: Wrapper,
+        },
+      );
       // wait for health check to run
       let environments: EnvironmentsWithHealth | undefined;
       await waitFor(() => {
@@ -331,9 +467,16 @@ describe("store/environments", () => {
 
     it("correctly reports disabled environments", async () => {
       const store = getStore();
-      renderHook(() => usePollEnvironmentHealth({ intervalMs: 5000 }), {
-        wrapper: Wrapper,
-      });
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 5000,
+            canAccessDatabase: true,
+          }),
+        {
+          wrapper: Wrapper,
+        },
+      );
       // wait for health check to run
       let environments: EnvironmentsWithHealth | undefined;
       await waitFor(() => {
@@ -355,9 +498,16 @@ describe("store/environments", () => {
     it("correctly reports region errors", async () => {
       server.use(buildServerErrorRegionResponse());
       const store = getStore();
-      renderHook(() => usePollEnvironmentHealth({ intervalMs: 5000 }), {
-        wrapper: await createProviderWrapper({ store }),
-      });
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 5000,
+            canAccessDatabase: true,
+          }),
+        {
+          wrapper: await createProviderWrapper({ store }),
+        },
+      );
       // wait for health check to run
       let environments: EnvironmentsWithHealth | undefined;
       await waitFor(() => {
@@ -376,6 +526,35 @@ describe("store/environments", () => {
       });
     });
 
+    it("reports enabled regions without connection details as unknown", async () => {
+      server.use(
+        buildEnabledRegionReponse({
+          sqlAddress: undefined,
+          httpAddress: undefined,
+        }),
+      );
+      const store = getStore();
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 5000,
+            canAccessDatabase: true,
+          }),
+        {
+          wrapper: Wrapper,
+        },
+      );
+      let environments: EnvironmentsWithHealth | undefined;
+      await waitFor(() => {
+        environments = store.get(environmentsWithHealth);
+        expect(environments).toBeTruthy();
+      });
+      expect(environments?.get("aws/us-east-1")).toEqual({
+        state: "unknown",
+        errors: [{ message: "Region has no connection details" }],
+      });
+    });
+
     it("correctly reports crashed environments", async () => {
       server.use(
         buildEnabledRegionReponse(),
@@ -385,9 +564,16 @@ describe("store/environments", () => {
         }),
       );
       const store = getStore();
-      renderHook(() => usePollEnvironmentHealth({ intervalMs: 5000 }), {
-        wrapper: await createProviderWrapper({ store }),
-      });
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 5000,
+            canAccessDatabase: true,
+          }),
+        {
+          wrapper: await createProviderWrapper({ store }),
+        },
+      );
       // wait for health check to run
       await act(() => new Promise((resolve) => setTimeout(resolve, 1)));
       let environments: EnvironmentsWithHealth | undefined;
@@ -436,9 +622,16 @@ describe("store/environments", () => {
     it("failed region api requests don't disable the environment", async () => {
       server.use(buildEnabledRegionReponse(), successfulHealthCheckResponse);
       const store = getStore();
-      renderHook(() => usePollEnvironmentHealth({ intervalMs: 100 }), {
-        wrapper: await createProviderWrapper({ store }),
-      });
+      renderHook(
+        () =>
+          usePollEnvironmentHealth({
+            intervalMs: 100,
+            canAccessDatabase: true,
+          }),
+        {
+          wrapper: await createProviderWrapper({ store }),
+        },
+      );
       // set focused, otherwise we won't poll
       act(() => store.set(isFocusedState, true));
       let environments: EnvironmentsWithHealth | undefined;

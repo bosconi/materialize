@@ -42,6 +42,13 @@ pub const DEFAULT_REFRESH_DROP_LRU_CACHE_SIZE: NonZeroUsize =
 /// assumption that a new instance of this session will be started soon.
 pub const DEFAULT_REFRESH_DROP_FACTOR: f64 = 0.05;
 
+/// The Frontegg permission a token must carry to connect to Materialize. Roles without it, like
+/// billing-only roles, are rejected.
+pub const REQUIRED_PERMISSION: &str = "materialize.database.access";
+
+/// The Frontegg permission that makes a user a Materialize superuser.
+pub const SUPERUSER_PERMISSION: &str = "materialize.database.superuser";
+
 /// The maximum length of a user name.
 pub const MAX_USER_NAME_LENGTH: usize = 255;
 
@@ -58,8 +65,6 @@ pub struct AuthenticatorConfig {
     pub tenant_id: Option<Uuid>,
     /// Function to provide system time to validate exp (expires at) field of JWTs.
     pub now: NowFn,
-    /// Name of admin role.
-    pub admin_role: String,
     /// How many [`AppPassword`]s we'll track the last dropped time for.
     ///
     /// TODO(parkmycar): Wire this up to LaunchDarkly.
@@ -114,7 +119,6 @@ impl Authenticator {
                 validation,
                 decoding_key: config.decoding_key,
                 tenant_id: config.tenant_id,
-                admin_role: config.admin_role,
                 now: config.now,
                 active_sessions,
                 dropped_sessions,
@@ -129,15 +133,11 @@ impl Authenticator {
         args: FronteggCliArgs,
         registry: &MetricsRegistry,
     ) -> Result<Option<Self>, Error> {
-        let config = match (
-            args.frontegg_tenant,
-            args.frontegg_api_token_url,
-            args.frontegg_admin_role,
-        ) {
-            (None, None, None) => {
+        let config = match (args.frontegg_tenant, args.frontegg_api_token_url) {
+            (None, None) => {
                 return Ok(None);
             }
-            (Some(tenant_id), Some(admin_api_token_url), Some(admin_role)) => {
+            (Some(tenant_id), Some(admin_api_token_url)) => {
                 let decoding_key = match (args.frontegg_jwk, args.frontegg_jwk_file) {
                     (None, Some(path)) => {
                         let jwk = std::fs::read(&path)
@@ -157,7 +157,6 @@ impl Authenticator {
                     decoding_key,
                     tenant_id: Some(tenant_id),
                     now: mz_ore::now::SYSTEM_TIME.clone(),
-                    admin_role,
                     refresh_drop_lru_size: DEFAULT_REFRESH_DROP_LRU_CACHE_SIZE,
                     refresh_drop_factor: DEFAULT_REFRESH_DROP_FACTOR,
                 }
@@ -319,6 +318,8 @@ impl Authenticator {
     ///
     ///   * The tenant ID in the token matches the `Authentication`'s tenant ID.
     ///
+    ///   * The token carries [`REQUIRED_PERMISSION`].
+    ///
     /// If `expected_user` is provided, the token's user name is additionally
     /// validated to match `expected_user`.
     pub fn validate_access_token(
@@ -415,7 +416,6 @@ struct AuthenticatorInner {
     #[derivative(Debug = "ignore")]
     decoding_key: DecodingKey,
     tenant_id: Option<Uuid>,
-    admin_role: String,
     now: NowFn,
     /// Session tracking.
     active_sessions: Mutex<BTreeMap<AppPassword, AuthSession>>,
@@ -616,6 +616,15 @@ impl AuthenticatorInner {
             }
         }
 
+        if !msg
+            .claims
+            .permissions
+            .iter()
+            .any(|p| p == REQUIRED_PERMISSION)
+        {
+            return Err(Error::MissingPermission);
+        }
+
         let user = msg.claims.user()?;
 
         if let Some(expected_user) = expected_user {
@@ -632,9 +641,11 @@ impl AuthenticatorInner {
             user: user.to_string(),
             user_id: msg.claims.user_id()?,
             tenant_id: msg.claims.tenant_id,
-            // The user is an administrator if they have the admin role that the
-            // `Authenticator` has been configured with.
-            is_admin: msg.claims.roles.contains(&self.admin_role),
+            is_admin: msg
+                .claims
+                .permissions
+                .iter()
+                .any(|p| p == SUPERUSER_PERMISSION),
             groups,
             _private: (),
         })
@@ -766,7 +777,7 @@ impl Claims {
                     .metadata
                     .as_ref()
                     .and_then(|m| m.user.as_deref())
-                    .ok_or(Error::MissingClaims)?;
+                    .ok_or(Error::MissingTenantApiTokenUser)?;
                 if is_email(user) {
                     return Err(Error::InvalidTenantApiTokenUser);
                 }
@@ -941,6 +952,22 @@ mod tests {
             claims.groups("groups"),
             Some(vec!["analytics".to_string(), "engineering".to_string()])
         );
+    }
+
+    /// A tenant API token without `metadata.user` was created without one, so
+    /// its error is a credential rejection, unlike a user token without an email.
+    #[mz_ore::test]
+    fn tenant_api_token_without_user_is_rejected() {
+        let mut claims = claims_with(json!({}));
+        claims.token_type = ClaimTokenType::TenantApiToken;
+        let err = claims.user().expect_err("no user declared");
+        assert!(matches!(err, Error::MissingTenantApiTokenUser), "{err:?}");
+        assert!(err.is_credential_rejection());
+
+        claims.token_type = ClaimTokenType::UserToken;
+        let err = claims.user().expect_err("no email");
+        assert!(matches!(err, Error::MissingClaims), "{err:?}");
+        assert!(!err.is_credential_rejection());
     }
 
     /// `roles` is a strongly typed field, so serde's `flatten` never routes it

@@ -121,6 +121,13 @@ case "$arch_gcc" in
     *) die "unknown host architecture \"$arch\"" ;;
 esac
 
+# Return address signing for the C and C++ dependencies, appended to CFLAGS
+# and CXXFLAGS in ci/builder/Dockerfile. Only aarch64 has it.
+c_branch_protection=""
+if [[ "$arch_gcc" = aarch64 ]]; then
+    c_branch_protection="-mbranch-protection=standard"
+fi
+
 docker_build_args="\
 --build-arg ARCH_GCC=$arch_gcc \
 --build-arg ARCH_GO=$arch_go \
@@ -128,7 +135,8 @@ docker_build_args="\
 --build-arg RUST_DATE=$rust_date \
 --build-arg RUST_COMPONENTS=$rust_components \
 --build-arg RUST_CPU_TARGET=$rust_cpu_target \
---build-arg RUST_TARGET_FEATURES=$rust_target_features"
+--build-arg RUST_TARGET_FEATURES=$rust_target_features \
+--build-arg C_BRANCH_PROTECTION=$c_branch_protection"
 
 uid=$(id -u)
 gid=$(id -g)
@@ -195,7 +203,12 @@ case "$cmd" in
         echo "$tag"
         ;;
     push)
-        docker login ghcr.io -u materialize-bot --password "$GITHUB_GHCR_TOKEN"
+        for delay in 1 2 4 8 16 32 60 60 60 ""; do
+            docker login ghcr.io -u materialize-bot --password "$GITHUB_GHCR_TOKEN" && break
+            [[ "$delay" ]] || die "docker login to ghcr.io failed"
+            echo "docker login failed, retrying in ${delay}s" >&2
+            sleep "$delay"
+        done
         for sleep_time in 5 10 20 40 60; do
             if build --push "$@"; then
                 exit 0
@@ -278,10 +291,20 @@ case "$cmd" in
             --env BUILDKITE_BRANCH
             --env BUILDKITE_ORGANIZATION_SLUG
             --env BUILDKITE_PULL_REQUEST
+            # Agents that route egress through a proxy set these. Elsewhere
+            # they are unset, and `--env VAR` skips unset variables.
+            --env HTTP_PROXY
+            --env HTTPS_PROXY
+            --env NO_PROXY
+            --env http_proxy
+            --env https_proxy
+            --env no_proxy
         )
 
         if [[ $secrets == "true" ]]; then
             args+=(
+                --env ANTITHESIS_API_KEY
+                --env ANTITHESIS_GCP_SERVICE_ACCOUNT_JSON
                 --env AWS_ACCESS_KEY_ID
                 --env AWS_DEFAULT_REGION
                 --env AWS_SECRET_ACCESS_KEY
@@ -303,7 +326,6 @@ case "$cmd" in
                 --env AZURE_SQL_DATABASE
                 --env AZURE_SQL_USER
                 --env AZURE_SQL_PASSWORD
-                --env GCP_SERVICE_ACCOUNT_JSON
                 # For test/terraform gcp-temporary and cargo-test through
                 # Buildkite OIDC
                 --env GCP_WORKLOAD_IDENTITY_PROVIDER
@@ -383,6 +405,16 @@ case "$cmd" in
                     --env "SSH_AUTH_SOCK=/tmp/ssh-agent.sock"
                 )
             fi
+            # Lets git in the container fetch from a private repository.
+            if [[ "${BUILDKITE:-}" && "$(github_repo)" != "MaterializeInc/materialize" ]]; then
+                # shellcheck disable=SC2016
+                git_credential_helper='!f() { token=${GITHUB_CI_ISSUE_REFERENCE_CHECKER_TOKEN:-$GITHUB_TOKEN}; test "$1" = get && test -n "$token" && printf "username=x-access-token\npassword=%s\n" "$token"; }; f'
+                args+=(
+                    --env GIT_CONFIG_COUNT=1
+                    --env GIT_CONFIG_KEY_0=credential.https://github.com.helper
+                    --env "GIT_CONFIG_VALUE_0=$git_credential_helper"
+                )
+            fi
         fi
 
         if [[ $detach_container == "true" ]]; then
@@ -422,6 +454,12 @@ case "$cmd" in
             args+=(
                 --user "$(id -u):$(stat -c %g /var/run/docker.sock)"
             )
+
+            # Docker's default seccomp profile only allows perf_event_open,
+            # which counting instructions in benches needs, with CAP_PERFMON.
+            if is_truthy "${CI_BUILDER_PERF_EVENTS:-0}"; then
+                args+=(--cap-add=PERFMON)
+            fi
 
             if [[ $secrets == "true" ]]; then
                 # Allow Docker-in-Docker by mounting the Docker socket in the
@@ -483,10 +521,14 @@ case "$cmd" in
             trap 'rm -f "$cid_file"' EXIT
         fi
         image="$image_registry/ci-builder:$tag"
-        # Try downloading the image a few times in case of registry flakiness
+        # Retry for about 4 minutes, the same budget as `DependencySet.acquire`
+        # in mzbuild.py. `docker run` makes the final attempt.
         if [[ "${CI:-}" ]]; then
             if ! docker inspect "$image" > /dev/null 2>&1; then
-                docker pull "$image" || (sleep 3 && docker pull "$image") || (sleep 3 && docker pull "$image") || sleep 3
+                for delay in 1 2 4 8 16 32 60 60 60; do
+                    docker pull "$image" && break
+                    sleep "$delay"
+                done
             fi
         fi
         docker run "${args[@]}" "$image" eatmydata "${docker_command[@]}"

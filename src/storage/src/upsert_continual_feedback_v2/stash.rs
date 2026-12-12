@@ -8,41 +8,43 @@
 // by the Apache License, Version 2.0.
 
 //! The upsert-v2 source stash: the consolidating diff, the stash batcher
-//! types, and the per-flavor [`UpsertStashArm`]s.
+//! types, and the [`UpsertStashArm`].
 
+use differential_dataflow::batcher::Extract;
 use differential_dataflow::difference::{IsZero, Semigroup};
 use differential_dataflow::lattice::Lattice;
 use differential_dataflow::operators::arrange::agent::TraceAgent;
-use differential_dataflow::trace::chunk::ChunkBatcher;
-use differential_dataflow::trace::{Batcher, TraceReader};
-use mz_repr::{Diff, GlobalId, Row};
-use mz_row_spine::FundedValRowSpine;
+use differential_dataflow::trace::TraceReader;
+use differential_dataflow::trace::chunk::ChunkMerger;
+use differential_dataflow::trace::implementations::spine_fueled::SpineBatch;
+use mz_repr::{GlobalId, Row};
 use mz_timely_util::columnar::Column;
 use mz_timely_util::columnar::batcher::ColumnChunker;
-use mz_timely_util::columnar::chunk::{ColumnChunk, StorageSpill};
-use mz_timely_util::columnar::merge_batcher::ColumnMergeBatcher;
+use mz_timely_util::columnar::chunk::{ChunkChunker, ColumnChunk, StorageSpill};
+use mz_timely_util::operator::ConsolidatingBatcher;
 use timely::container::{ContainerBuilder, PushInto};
 use timely::dataflow::operators::Capability;
 use timely::order::TotalOrder;
+use timely::progress::frontier::AntichainRef;
 use timely::progress::timestamp::Refines;
 use timely::progress::{Antichain, Timestamp};
 
 use super::UpsertOutputHandle;
-use super::drain::{DrainStats, drain_sealed_input_chunked, drain_sealed_input_paged};
+use super::drain::{DrainStats, drain_sealed_input_chunked};
 use super::feedback::FeedbackSpine;
 use crate::upsert::UpsertKey;
 
 // The source stash carries the upsert payload in a custom diff type so the
 // merge batcher consolidates by (key, time), keeping the update with the
 // highest `FromTime` (latest source offset) per group. The diff is `Columnar`
-// so the paged merge batcher can store it in a `Column` and page it out of RSS.
+// so the stash batcher can store it in a `Column` chunk.
 //
 // The value is a tag-encoded `Row` (see `upsert_value_to_row`) rather than an
 // `UpsertValue`: folding both the `Ok` and `Err` arms into one `Row` lets the
 // value share a single columnar byte container, and `Row` already implements
 // `Columnar`. `None` is a deletion tombstone.
 
-// Derive ordering on the generated `UpsertDiffReference` too: the paged merge
+// Derive ordering on the generated `UpsertDiffReference` too: the stash
 // batcher requires `Ref: Ord` to sort the `(key, time, diff)` columns it
 // consolidates. The derived order (by `from_time`, then `value`) is fine —
 // "max FromTime wins" can tie only between equal `from_time`s, and a source
@@ -70,7 +72,7 @@ impl<O: Ord + Clone> Semigroup for UpsertDiff<O> {
     }
 }
 
-// Accumulate a borrowed columnar reference: the paged merge batcher consolidates
+// Accumulate a borrowed columnar reference: the stash batcher consolidates
 // `Column`-resident diffs through this path on every fold of an equal
 // `(key, time)` run. Materialize only the order key to decide the "max FromTime
 // wins" comparison — copying the value `Row` out of the column solely when `rhs`
@@ -121,19 +123,13 @@ type UpsertChunk<T, O> = ColumnChunk<(T, UpsertKey), T, UpsertDiff<O>, StorageSp
 /// process buffer pool (see `mz_timely_util::columnar::chunk`), so the
 /// not-yet-eligible backlog (the snapshot / persist-lag window) pages out of
 /// RSS instead of growing it.
-type UpsertChunkBatcher<T, O> = ChunkBatcher<UpsertChunk<T, O>>;
+type UpsertChunkBatcher<T, O> = ConsolidatingBatcher<
+    ChunkChunker<(T, UpsertKey), T, UpsertDiff<O>, StorageSpill>,
+    ChunkMerger<UpsertChunk<T, O>>,
+>;
 
-/// The paged flavor's stash: the paged columnar merge batcher, consolidating
-/// like [`UpsertChunkBatcher`] but storing each chain entry as a `Column`
-/// routed through the storage-owned pager, which pages cold chains out of
-/// RSS.
-type UpsertPagedBatcher<T, O> = ColumnMergeBatcher<UpsertKey, T, UpsertDiff<O>>;
-
-/// The chunker that sorts and consolidates raw input into the `Column` chunks
-/// the paged stash batcher consumes.
-type UpsertChunker<T, O> = ColumnChunker<UpsertUpdate<T, O>>;
-
-/// [`UpsertChunker`]'s time-major counterpart, for the chunked stash.
+/// The chunker that sorts and consolidates raw input into the time-major
+/// `Column` chunks the stash batcher consumes.
 type TimeMajorChunker<T, O> = ColumnChunker<TimeMajorUpdate<T, O>>;
 
 /// The start of the `mz_repr::Timestamp` after `persist_upper`'s, capped at
@@ -164,30 +160,48 @@ fn next_outer<T: Refines<mz_repr::Timestamp>>(ts: &T) -> Option<T> {
     ts.clone().to_outer().try_step_forward().map(T::to_inner)
 }
 
-/// The flavor-specific pieces of the upsert-v2 operator: the stash batcher,
-/// the feedback arrangement's spine, and how the drain reads prior state.
-/// [`build_upsert_operator`](super::build_upsert_operator) holds the
-/// flavor-independent operator loop and calls through this trait at the few
-/// points where the flavors diverge.
+/// The pieces of the upsert-v2 operator that depend on the stash
+/// representation: the stash batcher, the feedback arrangement's spine, and
+/// how the drain reads prior state.
+/// [`build_upsert_operator`](super::build_upsert_operator) holds the operator
+/// loop and calls through this trait at those points.
 pub(super) trait UpsertStashArm<T, O>
 where
-    T: Timestamp + Lattice + columnar::Columnar + Default,
+    T: Timestamp + Lattice + mz_timely_util::columnar::chunk::PoolColumnar + Default,
     for<'a> columnar::Ref<'a, T>: Copy + Ord,
-    O: columnar::Columnar + Default + Ord + Clone + Send + Sync + 'static,
+    O: mz_timely_util::columnar::chunk::PoolColumnar
+        + Default
+        + Ord
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     for<'a> columnar::Ref<'a, O>: Ord + Copy,
 {
     /// The feedback arrangement's spine. `'static` because the operator
     /// future owns a trace agent for it.
-    type Spine: TraceReader<Time = T> + 'static;
+    type Spine: TraceReader<Time = T, Batch: SpineBatch> + 'static;
     /// The source-stash batcher. `'static` because the operator future owns
     /// it.
-    type Batcher: Batcher<Time = T> + 'static;
+    type Batcher: 'static;
+    /// The chunk representation the stash batcher accumulates into.
+    type Chunk;
 
     /// Sorts and consolidates raw updates into the batcher's chunks.
     type Chunker: Default + 'static;
 
     /// A new stash batcher for one source dataflow.
     fn new_batcher() -> Self::Batcher;
+
+    /// Carve the chain of updates `upper` unblocks out of the stash.
+    ///
+    /// Returns the chunks and a lower bound on the times of what stays behind. The stash keeps
+    /// the chunks as they are: a caller that wanted a trace batch would have to take it apart
+    /// again.
+    fn extract(
+        batcher: &mut Self::Batcher,
+        upper: AntichainRef<T>,
+    ) -> (Vec<Self::Chunk>, Antichain<T>);
 
     /// Consolidate `updates` through `chunker` into chunks and push them into
     /// `batcher`, emptying `updates` (keeping its capacity). The chunker
@@ -202,7 +216,7 @@ where
     /// Classify one sealed stash against `persist_upper` and emit eligible
     /// output; see [`DrainStats`].
     async fn drain(
-        sealed: Vec<<Self::Batcher as Batcher>::Output>,
+        sealed: Vec<Self::Chunk>,
         ineligible: &mut Vec<UpsertUpdate<T, O>>,
         output_handle: &UpsertOutputHandle<T>,
         output_cap: &Capability<T>,
@@ -258,17 +272,32 @@ pub(super) struct ChunkedArm;
 impl<T, O> UpsertStashArm<T, O> for ChunkedArm
 where
     T: Timestamp + TotalOrder + Lattice + Sync,
-    T: columnation::Columnation + columnar::Columnar + Default,
+    T: columnation::Columnation + mz_timely_util::columnar::chunk::PoolColumnar + Default,
     for<'a> columnar::Ref<'a, T>: Copy + Ord,
-    O: columnar::Columnar + Default + Ord + Clone + Send + Sync + 'static,
+    O: mz_timely_util::columnar::chunk::PoolColumnar
+        + Default
+        + Ord
+        + Clone
+        + Send
+        + Sync
+        + 'static,
     for<'a> columnar::Ref<'a, O>: Ord + Copy,
 {
     type Spine = FeedbackSpine<T>;
     type Batcher = UpsertChunkBatcher<T, O>;
+    type Chunk = UpsertChunk<T, O>;
     type Chunker = TimeMajorChunker<T, O>;
 
     fn new_batcher() -> Self::Batcher {
-        Batcher::new(None, 0)
+        ConsolidatingBatcher::new(None, 0)
+    }
+
+    fn extract(
+        batcher: &mut Self::Batcher,
+        upper: AntichainRef<T>,
+    ) -> (Vec<Self::Chunk>, Antichain<T>) {
+        let (chain, frontier) = batcher.extract(upper);
+        (chain.unwrap_or_default(), frontier.to_owned())
     }
 
     fn flush(
@@ -280,7 +309,7 @@ where
             updates,
             chunker,
             |(key, ts, diff), raw| raw.push_into(&((ts.clone(), key), ts, diff)),
-            |chunk| batcher.push_into(ColumnChunk::from_body(chunk)),
+            |chunk| batcher.push_chunk(ColumnChunk::from_body(chunk)),
         );
     }
 
@@ -296,68 +325,6 @@ where
     ) -> DrainStats {
         drain_sealed_input_chunked(
             sealed.into_iter().map(ColumnChunk::into_body),
-            ineligible,
-            output_handle,
-            output_cap,
-            persist_upper,
-            trace,
-            worker_id,
-            source_id,
-        )
-        .await
-    }
-}
-
-/// The paged flavor: [`UpsertPagedBatcher`] stash, `ValRowSpine` feedback
-/// arrangement, cursor drain. Cold chains page out of RSS through the
-/// storage-owned column pager, captured once per batcher at construction.
-pub(super) struct PagedArm;
-
-impl<T, O> UpsertStashArm<T, O> for PagedArm
-where
-    T: Timestamp + TotalOrder + Lattice + Sync,
-    T: columnation::Columnation + columnar::Columnar + Default,
-    for<'a> columnar::Ref<'a, T>: Copy + Ord,
-    O: columnar::Columnar + Default + Ord + Clone + Send + Sync + 'static,
-    for<'a> columnar::Ref<'a, O>: Ord + Copy,
-{
-    type Spine = FundedValRowSpine<UpsertKey, T, Diff>;
-    type Batcher = UpsertPagedBatcher<T, O>;
-    type Chunker = UpsertChunker<T, O>;
-
-    fn new_batcher() -> Self::Batcher {
-        let mut batcher: UpsertPagedBatcher<T, O> = Batcher::new(None, 0);
-        batcher.set_pager(crate::upsert::upsert_stash_pager::pager());
-        batcher
-    }
-
-    fn flush(
-        updates: &mut Vec<UpsertUpdate<T, O>>,
-        chunker: &mut Self::Chunker,
-        batcher: &mut Self::Batcher,
-    ) {
-        flush_through(
-            updates,
-            chunker,
-            |update, raw| raw.push_into(&update),
-            // The pager's chains are edge containers, so the body goes back
-            // onto one.
-            |chunk| batcher.push_into(Column::from(chunk)),
-        );
-    }
-
-    async fn drain(
-        sealed: Vec<Column<UpsertUpdate<T, O>>>,
-        ineligible: &mut Vec<UpsertUpdate<T, O>>,
-        output_handle: &UpsertOutputHandle<T>,
-        output_cap: &Capability<T>,
-        persist_upper: &Antichain<T>,
-        trace: &mut TraceAgent<Self::Spine>,
-        worker_id: usize,
-        source_id: GlobalId,
-    ) -> DrainStats {
-        drain_sealed_input_paged(
-            sealed,
             ineligible,
             output_handle,
             output_cap,

@@ -15,15 +15,13 @@ from email.parser import Parser
 from pathlib import Path
 from typing import Literal
 
-import distutils.core  # pyright: ignore
+import distutils.core  # ty: ignore[import-not-found]
 import requests
 
 from materialize import spawn
 
 PACKAGE_PATHS: dict[str, Literal["setup.py", "pyproject.toml"]] = {
     "misc/dbt-materialize": "setup.py",
-    "misc/mcp-materialize": "pyproject.toml",
-    "misc/mcp-materialize-agents": "pyproject.toml",
 }
 
 
@@ -80,7 +78,6 @@ def build_package_setup_py(path: Path) -> None:
     spawn.runv(
         [sys.executable, "setup.py", "build", "sdist"],
         cwd=path,
-        env={**os.environ, "RELEASE_BUILD": "1"},
     )
 
 

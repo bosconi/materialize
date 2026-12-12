@@ -40,14 +40,14 @@ from functools import cache
 from pathlib import Path
 from tempfile import TemporaryFile
 from threading import Lock
-from typing import IO, Any, cast
+from typing import IO, Any, NoReturn, cast
 
 import requests
 import yaml
 from requests.auth import HTTPBasicAuth
 
 from materialize import MZ_ROOT, cargo, git, rustc_flags, spawn, ui, xcompile
-from materialize.docker import image_registry
+from materialize.docker import check_image_publishing, image_registry, image_suffix
 from materialize.rustc_flags import Sanitizer
 from materialize.xcompile import Arch, target
 
@@ -62,6 +62,58 @@ class RustIncrementalBuildFailure(Exception):
 class CargoRegistryFetchFailure(Exception):
     """A crates.io fetch that failed for transport reasons. Retrying recovers,
     and the target directories must be kept: nothing in them is corrupted."""
+
+
+def raise_if_retryable_build_failure(output: str) -> None:
+    """Raises `RustIncrementalBuildFailure` or `CargoRegistryFetchFailure` if
+    the output of a failed cargo invocation matches a known signature."""
+    incremental_build_failure_msgs = [
+        "panicked at compiler/rustc_metadata/src/rmeta/def_path_hash_map.rs",
+        "Found unstable fingerprints for",
+        "ld.lld: error: undefined symbol",
+        "truncated or malformed archive",
+        "signal: 11, SIGSEGV",
+    ]
+    registry_fetch_failure_msgs = [
+        "unable to update registry",
+    ]
+    # A cached build-script binary poisoned by cargo cache corruption dies
+    # with a bare ENOENT before doing any work. Both halves are required,
+    # and the error must be the exact bare line: "failed to run custom
+    # build command" alone is any build-script bug, which a retry cannot
+    # fix, and a build script that fails on a missing file with an error
+    # context of its own produces the ENOENT in a "Caused by:" detail line
+    # instead of the bare "Error:" line.
+    custom_build_script_enoent = "failed to run custom build command" in output and any(
+        line.strip() == "Error: No such file or directory (os error 2)"
+        for line in output.splitlines()
+    )
+    if custom_build_script_enoent or any(
+        msg in output for msg in incremental_build_failure_msgs
+    ):
+        raise RustIncrementalBuildFailure()
+    if any(msg in output for msg in registry_fetch_failure_msgs):
+        raise CargoRegistryFetchFailure()
+
+
+def exit_for_retryable_build_failure(
+    e: RustIncrementalBuildFailure | CargoRegistryFetchFailure,
+) -> NoReturn:
+    """Exits with 199, which Buildkite retries automatically (see
+    mkpipeline.py), after clearing the cargo target directories if they are
+    corrupted."""
+    if isinstance(e, RustIncrementalBuildFailure):
+        print(
+            "--- Detected incremental build failure, clearing cargo target directories"
+        )
+        for dir in ["target", "target-xcompile"]:
+            shutil.rmtree(MZ_ROOT / dir, ignore_errors=True)
+    else:
+        # Nothing on disk is corrupted, so keep the target directories. Wiping
+        # them would turn a network blip into a full rebuild of the workspace,
+        # here and in every later job that shares the agent's target directory.
+        print("--- Detected transient cargo registry failure, retrying")
+    sys.exit(199)
 
 
 def run_and_detect_retryable_build_failure(
@@ -131,38 +183,7 @@ def run_and_detect_retryable_build_failure(
     stderr_contents = stderr_result.getvalue()
     stderr_result.close()
     if retcode:
-        # Keep these signatures in sync with bin/clear-corrupted-cargo-target-dir.
-        incremental_build_failure_msgs = [
-            "panicked at compiler/rustc_metadata/src/rmeta/def_path_hash_map.rs",
-            "Found unstable fingerprints for",
-            "ld.lld: error: undefined symbol",
-            "signal: 11, SIGSEGV",
-        ]
-        registry_fetch_failure_msgs = [
-            "unable to update registry",
-        ]
-        combined = stdout_contents + stderr_contents
-        # A cached build-script binary poisoned by cargo cache corruption dies
-        # with a bare ENOENT before doing any work. Both halves are required,
-        # and the error must be the exact bare line: "failed to run custom
-        # build command" alone is any build-script bug, which a retry cannot
-        # fix, and a build script that fails on a missing file with an error
-        # context of its own produces the ENOENT in a "Caused by:" detail line
-        # instead of the bare "Error:" line.
-        custom_build_script_enoent = (
-            "failed to run custom build command" in combined
-            and any(
-                line.strip() == "Error: No such file or directory (os error 2)"
-                for line in combined.splitlines()
-            )
-        )
-        if custom_build_script_enoent or any(
-            msg in combined for msg in incremental_build_failure_msgs
-        ):
-            raise RustIncrementalBuildFailure()
-        if any(msg in combined for msg in registry_fetch_failure_msgs):
-            raise CargoRegistryFetchFailure()
-
+        raise_if_retryable_build_failure(stdout_contents + stderr_contents)
         raise subprocess.CalledProcessError(
             retcode, p.args, output=stdout_contents, stderr=stderr_contents
         )
@@ -201,6 +222,7 @@ class RepositoryDetails:
         coverage: Whether the repository has code coverage instrumentation
             enabled.
         sanitizer: Whether to use a sanitizer (address, hwaddress, cfi, thread, leak, memory, none)
+        antithesis: Whether to build the Rust binaries for Antithesis.
         cargo_workspace: The `cargo.Workspace` associated with the repository.
         image_registry: The Docker image registry to pull images from and push
             images to.
@@ -216,15 +238,18 @@ class RepositoryDetails:
         sanitizer: Sanitizer,
         image_registry: str,
         image_prefix: str,
+        antithesis: bool,
     ):
         self.root = root
         self.arch = arch
         self.profile = profile
         self.coverage = coverage
         self.sanitizer = sanitizer
+        self.antithesis = antithesis
         self.cargo_workspace = cargo.Workspace(root)
         self.image_registry = image_registry
         self.image_prefix = image_prefix
+        self.image_suffix = image_suffix()
 
     def build(
         self,
@@ -232,6 +257,7 @@ class RepositoryDetails:
         rustflags: list[str],
         channel: str | None = None,
         extra_env: dict[str, str] = {},
+        extra_cflags: list[str] = [],
     ) -> list[str]:
         """Start a build invocation for the configured architecture."""
         return xcompile.cargo(
@@ -240,6 +266,7 @@ class RepositoryDetails:
             subcommand=subcommand,
             rustflags=rustflags,
             extra_env=extra_env,
+            extra_cflags=extra_cflags,
         )
 
     def tool(self, name: str) -> list[str]:
@@ -668,6 +695,8 @@ class CargoPreImage(PreImage):
             flags += "coverage"
         if self.rd.sanitizer != Sanitizer.none:
             flags += self.rd.sanitizer.value
+        if self.rd.antithesis:
+            flags += "antithesis"
         flags.sort()
         return ",".join(flags)
 
@@ -736,6 +765,7 @@ class CargoBuild(CargoPreImage):
             if rd.sanitizer != Sanitizer.none
             else {}
         )
+        extra_cflags: list[str] = []
 
         # clang/lld `-22` suffixes must match the LLVM version of the rustc in
         # rust-version (root Cargo.toml) and the apt.llvm.org release in
@@ -744,17 +774,17 @@ class CargoBuild(CargoPreImage):
             rd.profile == Profile.RELEASE
             and rd.sanitizer == Sanitizer.none
             and not rd.coverage
+            and not rd.antithesis
         ):
             rustflags += [
                 "-Clinker-plugin-lto",
             ]
+            extra_cflags = ["-flto=thin"]
             extra_env = {
                 "CC": "clang-22",
                 "CXX": "clang++-22",
                 "AR": "llvm-ar-22",
                 "RANLIB": "llvm-ranlib-22",
-                "CFLAGS": "-flto=thin",
-                "CXXFLAGS": "-flto=thin",
                 # `-static-libstdc++` is unused when clang links a C program,
                 # and jemalloc's configure runs its `strerror_r` link checks
                 # with `-Werror`. Without `-Wno-unused-command-line-argument`
@@ -765,8 +795,19 @@ class CargoBuild(CargoPreImage):
                 "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER": "/usr/local/bin/clang-lld-22",
             }
 
+        if rd.antithesis:
+            rustflags = [*rustflags, *rustc_flags.antithesis]
+            # AWS-LC seeds from CPU jitter by default and aborts when its
+            # health tests fail, as they do on Antithesis's deterministic CPU.
+            extra_env = {**extra_env, "AWS_LC_SYS_NO_JITTER_ENTROPY": "1"}
+            features = [*(features or []), "mz-ore/antithesis"]
+
         cargo_build = rd.build(
-            "build", channel=None, rustflags=rustflags, extra_env=extra_env
+            "build",
+            channel=None,
+            rustflags=rustflags,
+            extra_env=extra_env,
+            extra_cflags=extra_cflags,
         )
 
         packages = set()
@@ -851,7 +892,7 @@ class CargoBuild(CargoPreImage):
             exe_path.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy(src, exe_path)
 
-            if self.strip:
+            if self.strip and not self.rd.antithesis:
                 # The debug information is large enough that it slows down CI,
                 # since we're packaging these binaries up into Docker images and
                 # shipping them around.
@@ -871,6 +912,13 @@ class CargoBuild(CargoPreImage):
                 spawn.runv(
                     [
                         *self.rd.tool("objcopy"),
+                        # Antithesis found no source locations in the DWARF
+                        # that the linker compressed with zstd.
+                        *(
+                            ["--decompress-debug-sections"]
+                            if self.rd.antithesis
+                            else []
+                        ),
                         "-R",
                         ".debug_pubnames",
                         "-R",
@@ -947,6 +995,8 @@ class CargoBuild(CargoPreImage):
             )
 
         inputs = super().inputs() | set(inp for dep in deps for inp in dep.inputs())
+        if self.rd.antithesis:
+            inputs.add("misc/python/materialize/rustc_flags.py")
         return inputs
 
 
@@ -1034,7 +1084,7 @@ class Image:
 
     def docker_name(self, tag: str | None = None) -> str:
         """Return the name of the image on Docker Hub at the given tag."""
-        name = f"{self.rd.image_registry}/{self.rd.image_prefix}{self.name}"
+        name = f"{self.rd.image_registry}/{self.rd.image_prefix}{self.name}{self.rd.image_suffix}"
         if tag:
             name += f":{tag}"
         return name
@@ -1104,6 +1154,8 @@ class ResolvedImage:
         Requires that the caller has already acquired all dependencies and
         prepared all `PreImage` actions via `PreImage.prepare_batch`.
         """
+        if push:
+            check_image_publishing()
         # Use a file lock to prevent parallel mzcompose processes from
         # racing on git clean / copy / strip for the same image directory.
         lock_dir = self.image.rd.root / "target" / "mzbuild-locks"
@@ -1134,6 +1186,7 @@ class ResolvedImage:
             "ARCH_GCC": str(self.image.rd.arch),
             "ARCH_GO": self.image.rd.arch.go_str(),
             "CI_SANITIZER": str(self.image.rd.sanitizer),
+            "ANTITHESIS": "1" if self.image.rd.antithesis else "",
         }
         f = self.write_dockerfile()
 
@@ -1169,6 +1222,10 @@ class ResolvedImage:
                 spec = spec.removeprefix(GHCR_PREFIX)
             docker_tag = f"docker.io/{spec}"
             ghcr_tag = f"{GHCR_PREFIX}{spec}"
+            # Suffixed images are private and only go to Docker Hub.
+            tags = (
+                [docker_tag] if self.image.rd.image_suffix else [docker_tag, ghcr_tag]
+            )
             cmd: Sequence[str] = [
                 "docker",
                 "buildx",
@@ -1177,16 +1234,13 @@ class ResolvedImage:
                 "-f",
                 "-",
                 *(f"--build-arg={k}={v}" for k, v in build_args.items()),
-                "-t",
-                docker_tag,
-                "-t",
-                ghcr_tag,
+                *(arg for tag in tags for arg in ("-t", tag)),
                 f"--platform=linux/{self.image.rd.arch.go_str()}",
                 str(self.image.path),
                 "--load",
             ]
 
-        if token := os.getenv("GITHUB_GHCR_TOKEN"):
+        if not self.image.rd.image_suffix and (token := os.getenv("GITHUB_GHCR_TOKEN")):
             spawn.runv(
                 [
                     "docker",
@@ -1205,7 +1259,7 @@ class ResolvedImage:
             # Push to both registries in parallel. With the docker driver,
             # the image is already in the local daemon after --load, so
             # docker push is the same mechanism buildx --push uses internally.
-            pending = [docker_tag, ghcr_tag]
+            pending = tags
             for sleep_time in [5, 10, 20, 40, 60, None]:
                 procs = [
                     subprocess.Popen(
@@ -1253,7 +1307,7 @@ class ResolvedImage:
                         # want to print output directly to terminal.
                         print(f"Retrying in {sleep_time}s ...")
                         time.sleep(sleep_time)
-                        sleep_time = min(sleep_time * 2, 10)
+                        sleep_time = min(sleep_time * 2, 60)
                         continue
                     else:
                         break
@@ -1267,7 +1321,9 @@ class ResolvedImage:
         if spec.startswith(GHCR_PREFIX):
             spec = spec.removeprefix(GHCR_PREFIX)
         ghcr_spec = f"{GHCR_PREFIX}{spec}"
-        if is_docker_image_pushed(spec) and is_ghcr_image_pushed(ghcr_spec):
+        if is_docker_image_pushed(spec) and (
+            self.image.rd.image_suffix or is_ghcr_image_pushed(ghcr_spec)
+        ):
             ui.say(f"{spec} already exists")
             return True
         return False
@@ -1455,10 +1511,12 @@ class DependencySet:
             max_retries: Number of retries on failure.
         """
 
-        # Only retry in CI runs since we struggle with flaky docker pulls there
+        # Only retry in CI runs since we struggle with flaky docker pulls there.
+        # 10 attempts with `try_pull`'s back-off span about 4 minutes. In GHCR
+        # incidents single pulls kept failing for minutes while others succeeded.
         if not max_retries:
             max_retries = (
-                5
+                10
                 if ui.env_is_truthy("CI")
                 and not ui.env_is_truthy("CI_ALLOW_LOCAL_BUILD")
                 else 1
@@ -1526,7 +1584,7 @@ class DependencySet:
         )
 
         def build_dep(dep):
-            end_time = time.time() + 600
+            end_time = time.time() + 1200
             while True:
                 if time.time() > end_time:
                     raise TimeoutError(
@@ -1615,6 +1673,7 @@ class Repository:
             sanitizer,
             image_registry,
             image_prefix,
+            ui.env_is_truthy("CI_ANTITHESIS"),
         )
         self.images: dict[str, Image] = {}
         self.compositions: dict[str, Path] = {}
@@ -1705,7 +1764,7 @@ class Repository:
             default=Arch.host(),
             help="the CPU architecture to build for",
             type=_parse_arch,
-            metavar="{" + ",".join(m.value for m in Arch) + "}",
+            choices=list(Arch),
         )
         parser.add_argument(
             "--image-registry",
@@ -1840,8 +1899,10 @@ def publish_multiarch_images(
     tag: str, dependency_sets: Iterable[Iterable[ResolvedImage]]
 ) -> None:
     """Publishes a set of docker images under a given tag."""
+    check_image_publishing()
     always_push_tags = ("latest", "unstable")
-    if ghcr_token := os.getenv("GITHUB_GHCR_TOKEN"):
+    ghcr_token = None if image_suffix() else os.getenv("GITHUB_GHCR_TOKEN")
+    if ghcr_token:
         spawn.runv(
             [
                 "docker",

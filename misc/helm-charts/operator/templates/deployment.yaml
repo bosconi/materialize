@@ -32,13 +32,17 @@ spec:
         runAsUser: 65532
         runAsNonRoot: true
       serviceAccountName: {{ include "materialize-operator.serviceAccountName" . }}
-      # On SIGTERM the operator releases its leadership lease, then keeps
-      # serving the conversion webhook for a few seconds while Kubernetes
-      # removes it from the webhook service's endpoints, then drains the
-      # in-flight conversion requests. Those steps run in sequence and are
-      # individually bounded in the binary, adding up to 15 seconds. This is
-      # set explicitly, rather than left to the Kubernetes default, so that the
-      # budget the binary assumes cannot drift away from what it is given.
+      {{- if .Values.operator.args.enableUserNamespaces }}
+      hostUsers: false
+      {{- end }}
+      # On SIGTERM the operator finishes its in-flight reconciliations and
+      # releases its leadership lease, then keeps serving the conversion
+      # webhook for a few seconds while Kubernetes removes it from the webhook
+      # service's endpoints, then drains the in-flight conversion requests.
+      # Those steps run in sequence and are individually bounded in the
+      # binary, adding up to 20 seconds. This is set explicitly, rather than
+      # left to the Kubernetes default, so that the budget the binary assumes
+      # cannot drift away from what it is given.
       terminationGracePeriodSeconds: 30
       {{- if .Values.operator.nodeSelector }}
       nodeSelector:
@@ -90,9 +94,6 @@ spec:
         {{- end }}
         {{- if not .Values.operator.args.enableLicenseKeyChecks }}
         - "--disable-license-key-checks"
-        {{- end }}
-        {{- range .Values.operator.args.licenseKeyIntermediateCerts }}
-        - "--license-key-intermediate-cert={{ . }}"
         {{- end }}
         {{- if not .Values.operator.args.enableDatabaseNetworkPolicies }}
         - "--disable-database-network-policies"
@@ -245,6 +246,8 @@ spec:
         {{- if .Values.balancerd.defaultResources }}
         - '--balancerd-default-resources={{ toJson .Values.balancerd.defaultResources }}'
         {{- end }}
+        - "--balancerd-readiness-probe-path={{ .Values.balancerd.readinessProbePath }}"
+        - "--balancerd-termination-grace-period-seconds={{ .Values.balancerd.terminationGracePeriodSeconds }}"
         {{- if .Values.console.nodeSelector }}
         {{- range $key, $value := .Values.console.nodeSelector }}
         - "--console-node-selector={{ $key }}={{ $value }}"
@@ -303,6 +306,9 @@ spec:
         {{- end }}
         {{- end }}
         - "--enable-security-context"
+        {{- if .Values.operator.args.enableUserNamespaces }}
+        - "--enable-user-namespaces"
+        {{- end }}
         {{- if .Values.schedulerName }}
         - "--scheduler-name={{ .Values.schedulerName }}"
         {{- end }}

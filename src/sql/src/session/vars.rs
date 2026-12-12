@@ -96,7 +96,7 @@ use uncased::UncasedStr;
 use crate::ast::Ident;
 use crate::session::user::User;
 
-pub(crate) mod constraints;
+pub mod constraints;
 pub(crate) mod definitions;
 pub(crate) mod errors;
 pub(crate) mod polyfill;
@@ -443,7 +443,7 @@ impl SessionVars {
         use definitions::*;
 
         let vars = [
-            &FAILPOINTS,
+            &UNSAFE_FAILPOINTS,
             &SERVER_VERSION,
             &SERVER_VERSION_NUM,
             &SQL_SAFE_UPDATES,
@@ -1234,6 +1234,7 @@ impl SystemVars {
             &MAX_SECRETS,
             &MAX_ROLES,
             &MAX_NETWORK_POLICIES,
+            &MAX_QUERY_POLICIES,
             &MAX_RULES_PER_NETWORK_POLICY,
             &MAX_RESULT_SIZE,
             &MAX_COPY_FROM_ROW_SIZE,
@@ -1275,6 +1276,7 @@ impl SystemVars {
             &PG_SOURCE_TCP_USER_TIMEOUT,
             &PG_SOURCE_TCP_CONFIGURE_SERVER,
             &PG_SOURCE_SNAPSHOT_STATEMENT_TIMEOUT,
+            &PG_SOURCE_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT,
             &PG_SOURCE_WAL_SENDER_TIMEOUT,
             &PG_SOURCE_SNAPSHOT_COLLECT_STRICT_COUNT,
             &MYSQL_SOURCE_TCP_KEEPALIVE,
@@ -1461,6 +1463,11 @@ impl SystemVars {
     /// that shouldn't be synced by SystemParameterFrontend.
     pub fn iter_synced(&self) -> impl Iterator<Item = &dyn Var> {
         self.iter().filter(|v| v.name() != ENABLE_LAUNCHDARKLY.name)
+    }
+
+    /// Returns the [`VarDefinition`] of the named configuration parameter, if it exists.
+    pub fn definition(&self, name: &str) -> Option<&VarDefinition> {
+        self.vars.get(UncasedStr::new(name)).map(|v| &v.definition)
     }
 
     /// Returns an iterator over the configuration parameters that can be overriden per-Session.
@@ -1787,6 +1794,11 @@ impl SystemVars {
         *self.expect_value(&MAX_NETWORK_POLICIES)
     }
 
+    /// Returns the value of the `max_query_policies` configuration parameter.
+    pub fn max_query_policies(&self) -> u32 {
+        *self.expect_value(&MAX_QUERY_POLICIES)
+    }
+
     /// Returns the value of the `max_network_policies` configuration parameter.
     pub fn max_rules_per_network_policy(&self) -> u32 {
         *self.expect_value(&MAX_RULES_PER_NETWORK_POLICY)
@@ -1931,6 +1943,12 @@ impl SystemVars {
     /// Returns the `pg_source_snapshot_statement_timeout` configuration parameter.
     pub fn pg_source_snapshot_statement_timeout(&self) -> Duration {
         *self.expect_value(&PG_SOURCE_SNAPSHOT_STATEMENT_TIMEOUT)
+    }
+
+    /// Returns the `pg_source_snapshot_idle_in_transaction_session_timeout` configuration
+    /// parameter.
+    pub fn pg_source_snapshot_idle_in_transaction_session_timeout(&self) -> Duration {
+        *self.expect_value(&PG_SOURCE_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT)
     }
 
     /// Returns the `pg_source_wal_sender_timeout` configuration parameter.
@@ -2428,6 +2446,7 @@ impl SystemVars {
             || name == PG_SOURCE_TCP_USER_TIMEOUT.name()
             || name == PG_SOURCE_TCP_CONFIGURE_SERVER.name()
             || name == PG_SOURCE_SNAPSHOT_STATEMENT_TIMEOUT.name()
+            || name == PG_SOURCE_SNAPSHOT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT.name()
             || name == PG_SOURCE_WAL_SENDER_TIMEOUT.name()
             || name == PG_SOURCE_SNAPSHOT_COLLECT_STRICT_COUNT.name()
             || name == MYSQL_SOURCE_TCP_KEEPALIVE.name()
@@ -2459,7 +2478,7 @@ impl SystemVars {
     }
 
     /// Returns whether the named variable is a dyncfg configuration parameter.
-    fn is_dyncfg_var(&self, name: &str) -> bool {
+    pub fn is_dyncfg_var(&self, name: &str) -> bool {
         self.dyncfgs.entries().any(|e| name == e.name())
     }
 }
@@ -2524,6 +2543,12 @@ pub fn is_cluster_scheduling_var(name: &str) -> bool {
 /// Returns whether the named variable is an HTTP server related config var.
 pub fn is_http_config_var(name: &str) -> bool {
     name == WEBHOOK_CONCURRENT_REQUEST_LIMIT.name()
+}
+
+/// Whether `name` is a system parameter that sessions copy at connect time.
+pub fn is_session_default(name: &str) -> bool {
+    SESSION_SYSTEM_VARS.contains_key(UncasedStr::new(name))
+        || name.eq_ignore_ascii_case(STATEMENT_LOGGING_DEFAULT_SAMPLE_RATE.name())
 }
 
 /// Set of [`SystemVar`]s that can also get set at a per-Session level.

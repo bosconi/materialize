@@ -70,7 +70,7 @@ use mz_storage_client::metrics::StorageControllerMetrics;
 use mz_storage_client::statistics::{
     ControllerSinkStatistics, ControllerSourceStatistics, WebhookStatistics,
 };
-use mz_storage_client::storage_collections::StorageCollections;
+use mz_storage_client::storage_collections::{StorageCollections, shard_has_no_updates};
 use mz_storage_types::configuration::StorageConfiguration;
 use mz_storage_types::connections::ConnectionContext;
 use mz_storage_types::connections::inline::InlinedConnection;
@@ -737,14 +737,16 @@ impl StorageController for Controller {
         storage_metadata: &StorageMetadata,
         collections: Vec<(GlobalId, RelationDesc)>,
     ) -> Result<(), StorageError> {
+        use futures::TryStreamExt;
+
         let persist_client = self
             .persist
             .open(self.persist_location.clone())
             .await
             .unwrap();
+        let persist_client = &persist_client;
 
-        for (global_id, relation_desc) in collections {
-            let shard_id = storage_metadata.get_collection_shard(global_id)?;
+        let evolve = |shard_id, global_id: GlobalId, relation_desc: RelationDesc| async move {
             let diagnostics = Diagnostics {
                 shard_name: global_id.to_string(),
                 handle_purpose: "evolve nullability for bootstrap".to_string(),
@@ -755,7 +757,7 @@ impl StorageController for Controller {
                 .expect("invalid persist usage");
             let Some((schema_id, current_schema, _)) = latest_schema else {
                 tracing::debug!(?global_id, "no schema registered");
-                continue;
+                return Ok(());
             };
             tracing::debug!(?global_id, ?current_schema, new_schema = ?relation_desc, "migrating schema");
 
@@ -794,9 +796,33 @@ impl StorageController for Controller {
                     });
                 }
             };
+            Ok(())
+        };
+
+        // A replacement materialized view writes to the shard of its target. The collections of
+        // a shard evolve in order, each seeing the schema the previous one registered.
+        let mut by_shard: BTreeMap<_, Vec<_>> = BTreeMap::new();
+        for (global_id, relation_desc) in collections {
+            let shard_id = storage_metadata.get_collection_shard(global_id)?;
+            by_shard
+                .entry(shard_id)
+                .or_default()
+                .push((global_id, relation_desc));
         }
 
-        Ok(())
+        // Shards evolve concurrently. `latest_schema` initializes a shard that has never been
+        // used, with a blob write and a consensus write, and on the first boot of an environment
+        // that is every shard.
+        futures::stream::iter(by_shard)
+            .map(|(shard_id, collections)| async move {
+                for (global_id, relation_desc) in collections {
+                    evolve(shard_id, global_id, relation_desc).await?;
+                }
+                Ok(())
+            })
+            .buffer_unordered(50)
+            .try_collect()
+            .await
     }
 
     /// Create and "execute" the described collection.
@@ -1063,11 +1089,17 @@ impl StorageController for Controller {
                 // We don't care about the dependency since when the write
                 // frontier is empty. In that case, no-one can write down any
                 // more updates.
-                if description.primary.is_none() {
-                    mz_ore::soft_assert_or_log!(
-                        write_frontier.elements() == &[Timestamp::MIN]
-                            || write_frontier.is_empty()
-                            || PartialOrder::less_than(&dependency_since, &write_frontier),
+                //
+                // An ingestion export whose shard holds no updates is exempt,
+                // see `StorageCollectionsImpl::create_collections_for_bootstrap`.
+                if description.primary.is_none()
+                    && write_frontier.elements() != &[Timestamp::MIN]
+                    && !write_frontier.is_empty()
+                    && !PartialOrder::less_than(&dependency_since, &write_frontier)
+                    && !(matches!(data_source, DataSource::IngestionExport { .. })
+                        && shard_has_no_updates(persist_client, id, &metadata).await)
+                {
+                    mz_ore::soft_panic_or_log!(
                         "dependency since has advanced past dependent ({id}) upper \n
                             dependent ({id}): upper {:?} \n
                             dependency since {:?} \n

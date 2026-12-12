@@ -36,7 +36,7 @@ import traceback
 import urllib.parse
 import xml.etree.ElementTree as ET
 from collections import OrderedDict
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager
 from inspect import Traceback, getframeinfo, getmembers, isfunction, stack
 from pathlib import Path
@@ -50,7 +50,7 @@ from psycopg import Connection, Cursor
 from psycopg.sql import Composed
 
 from materialize import MZ_ROOT, buildkite, mzbuild, spawn, ui
-from materialize.docker import image_registry
+from materialize.docker import mz_image
 from materialize.mzcompose import cluster_replica_size_map, loader
 from materialize.mzcompose.service import Service as MzComposeService
 from materialize.mzcompose.services.materialized import (
@@ -107,7 +107,7 @@ class WorkflowArgumentParser(argparse.ArgumentParser):
 
     def parse_known_args(
         self,
-        args: Sequence[str] | None = None,
+        args: Iterable[str] | None = None,
         namespace: argparse.Namespace | None = None,
     ) -> tuple[argparse.Namespace, list[str]]:
         ns, extras = super().parse_known_args(args or self.args, namespace)
@@ -150,6 +150,7 @@ class Composition:
         self._tls = threading.local()
         self.sources_and_sinks_ignored_from_validation = set()
         self.is_sanity_restart_mz = sanity_restart_mz
+        self.sanity_restart_max_retries = 60
         self.current_test_case_name_override: str | None = None
         self.host_network = host_network
         self.resolve_image_specs = resolve_image_specs
@@ -264,7 +265,7 @@ class Composition:
         self.current_test_case_name_override = test_case_name
 
     def _munge_services(
-        self, services: list[tuple[str, dict]]
+        self, services: Iterable[tuple[str, dict]]
     ) -> mzbuild.DependencySet:
         images = []
 
@@ -629,7 +630,7 @@ class Composition:
     @contextmanager
     def override(
         self, *services: "MzComposeService", fail_on_new_service: bool = True
-    ) -> Iterator[None]:
+    ) -> Generator[None]:
         """Temporarily update the composition with the specified services.
 
         The services must already exist in the composition. They restored to
@@ -691,7 +692,7 @@ class Composition:
             self._invalidate_compose_files()
 
     @contextmanager
-    def test_case(self, name: str) -> Iterator[None]:
+    def test_case(self, name: str) -> Generator[None]:
         """Execute a test case.
 
         This context manager provides a very lightweight testing framework. If
@@ -995,7 +996,7 @@ class Composition:
     @contextmanager
     def _testdrive_junit(
         self, args: tuple[str, ...] | list[str], service: str = "testdrive"
-    ) -> Iterator[tuple[str, ...]]:
+    ) -> Generator[tuple[str, ...]]:
         """Wraps a testdrive invocation to capture per-file error details via
         testdrive's own --junit-report, replacing generic docker compose
         failures with specific testdrive errors when available."""
@@ -1256,7 +1257,7 @@ class Composition:
             # Restore even on failure: otherwise the next test in the same
             # composition would inherit the sleep-infinity entrypoint.
             if old_compose is not None:
-                self.compose = old_compose  # type: ignore
+                self.compose = old_compose
                 self._invalidate_compose_files()
 
     def validate_sources_sinks_clusters(self) -> str | None:
@@ -1328,7 +1329,7 @@ class Composition:
             self.kill("materialized")
             with self.override(
                 Materialized(
-                    image=f"{image_registry()}/materialized:{version}",
+                    image=mz_image("materialized", version),
                     environment_extra=["MZ_DEPLOY_GENERATION=1"],
                     healthcheck=LEADER_STATUS_HEALTHCHECK,
                 )
@@ -1396,15 +1397,14 @@ class Composition:
 
             self.sql("SELECT 1")
 
-            NUM_RETRIES = 60
-            for i in range(NUM_RETRIES + 1):
+            num_retries = self.sanity_restart_max_retries
+            for i in range(num_retries + 1):
                 error = self.validate_sources_sinks_clusters()
                 if not error:
                     break
-                if i == NUM_RETRIES:
+                if i == num_retries:
                     raise ValueError(error)
-                # Sources and cluster replicas need a few seconds to start up
-                print(f"Retrying ({i + 1}/{NUM_RETRIES})...")
+                print(f"Retrying ({i + 1}/{num_retries})...")
                 time.sleep(1)
         else:
             ui.header(

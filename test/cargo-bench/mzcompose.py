@@ -19,9 +19,10 @@ current-commit build does not reuse the developer's own `target/` cache; the
 first run compiles it from scratch into a parked target dir and later runs
 reuse that.
 
-A package whose dependency closure has no committed change between the ancestor
-and the current commit is not built at all: identical source at identical paths
-would only reproduce the identical-binary skip below at the cost of two builds.
+Unless the benchmark harness changed, a package whose dependency closure has no
+committed change between the ancestor and the current commit is not built at
+all: identical source at identical paths would only reproduce the
+identical-binary skip below at the cost of two builds.
 That prediction is unchecked by construction, so scheduled runs build those
 packages anyway and fail when a predicted-unchanged package yields differing
 binaries, which points at a hole in the closure or an unpinned compile-time
@@ -42,11 +43,12 @@ from materialize import MZ_ROOT, buildkite, git, spawn
 from materialize.cargo_bench.ancestor import clamp_to_baseline
 from materialize.cargo_bench.compare import (
     CompareReport,
-    Verdict,
     compare,
     confirm,
+    failure_details,
     render_markdown,
 )
+from materialize.cargo_bench.host import describe_host
 from materialize.cargo_bench.targets import (
     BenchTarget,
     BuiltBench,
@@ -59,6 +61,7 @@ from materialize.cargo_bench.targets import (
 )
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.composition import Composition, WorkflowArgumentParser
+from materialize.mzcompose.test_result import FailedTestExecutionError
 
 SERVICES = []
 
@@ -76,6 +79,8 @@ RERUN = "confirm"
 # dependency versions, workspace profiles, and the rustflags cargo applies.
 BUILD_INPUTS = ("Cargo.lock", "Cargo.toml", ".cargo")
 
+HARNESS_INPUTS = ("test/cargo-bench", "misc/python/materialize/cargo_bench")
+
 
 @dataclass(frozen=True)
 class TargetFailure:
@@ -84,8 +89,10 @@ class TargetFailure:
 
 
 def resolve_ancestor() -> str:
-    """Pick the commit to compare against: `default_ancestor()`, moved forward to the bench baseline when HEAD contains the baseline and that ancestor does not."""
+    """Choose the comparison commit, clamping PR merge bases to the bench baseline."""
     ancestor = default_ancestor()
+    if not buildkite.is_in_pull_request():
+        return ancestor
     clamped = clamp_to_baseline(ancestor, "HEAD", MZ_ROOT)
     if clamped != ancestor:
         print(
@@ -95,7 +102,7 @@ def resolve_ancestor() -> str:
 
 
 def default_ancestor() -> str:
-    """The merge base in a pull request, else the latest release tag."""
+    """The PR merge base, or the latest stable release's commit."""
     if buildkite.is_in_pull_request():
         return buildkite.get_merge_base()
     current = MzVersion.parse_cargo()
@@ -108,12 +115,9 @@ def default_ancestor() -> str:
     ]
     if not releases:
         raise RuntimeError(f"no release tag older than {current} found")
-    tag = spawn.capture(
+    return spawn.capture(
         ["git", "rev-parse", f"{max(releases)}^{{commit}}"], cwd=MZ_ROOT
     ).strip()
-    # The tag sits on its release branch and carries backports that main
-    # lacks, so the comparison point is where that branch left main.
-    return spawn.capture(["git", "merge-base", tag, "HEAD"], cwd=MZ_ROOT).strip()
 
 
 def target_dir() -> Path:
@@ -321,44 +325,37 @@ def loaded_image_digest(executable: Path, scratch: Path) -> str | None:
 
 
 def run_pair(
-    ancestor_bin: BuiltBench,
-    head_bin: BuiltBench,
+    first_bin: BuiltBench,
+    second_bin: BuiltBench,
     env: dict[str, str],
     home: Path,
     filter_args: list[str],
     label_suffix: str,
     header_suffix: str,
+    *,
+    baseline: str = BASELINE,
 ) -> tuple[int | None, int | None]:
-    """Run ancestor then current into `home`, returning each side's exit code on failure, else `None`.
-
-    The current side runs even when the ancestor failed, so a failure on
-    the ancestor still yields current numbers, which then show as new.
-    """
-    ancestor_rc = run_bench(
-        ancestor_bin,
-        [*filter_args, "--save-baseline", BASELINE],
+    """Save the first binary's baseline, compare the second, and return exit codes in run order."""
+    first_rc = run_bench(
+        first_bin,
+        [*filter_args, "--save-baseline", baseline],
         env,
         home,
-        "ancestor" + label_suffix,
+        baseline + label_suffix,
     )
-    # Criterion's --save-baseline leaves a `new/` copy of the ancestor run
-    # behind in addition to the baseline it saves. An id absent at HEAD would
-    # otherwise keep that copy and get reported as a HEAD result carrying the
-    # ancestor's numbers. Criterion recreates `new/` on the HEAD run and only
-    # reads `ancestor/estimates.json` and `ancestor/sample.json` for
-    # comparison, so removing it here is safe.
-    for d in home.rglob("new"):
-        if d.is_dir():
-            shutil.rmtree(d)
-    head_rc = run_bench(
-        head_bin,
-        [*filter_args, "--baseline-lenient", BASELINE],
+    # Criterion also leaves the first side's results in new/. Only the
+    # second side may populate it, including when a benchmark ID is missing.
+    for estimates in home.rglob("new/estimates.json"):
+        shutil.rmtree(estimates.parent)
+    second_rc = run_bench(
+        second_bin,
+        [*filter_args, "--baseline-lenient", baseline],
         env,
         home,
-        "current" + label_suffix,
+        ("current" if baseline == BASELINE else BASELINE) + label_suffix,
         header_suffix,
     )
-    return ancestor_rc, head_rc
+    return first_rc, second_rc
 
 
 def run_benches(
@@ -369,6 +366,8 @@ def run_benches(
     env: dict[str, str],
     results_root: Path,
     threshold: float,
+    *,
+    force_run: bool = False,
 ) -> tuple[
     list[TargetFailure], list[TargetFailure], list[TargetFailure], list[BuiltBench]
 ]:
@@ -378,20 +377,17 @@ def run_benches(
     ancestor target and then every HEAD target, keeps the machine's page
     cache and thermal state close between the two runs of a benchmark, which
     is what produced repeatable false regressions in the I/O-bound
-    mz-ore/pager benches when the two phases ran far apart. A target present
+    mz-ore benches when the two phases ran far apart. A target present
     only in the ancestor is never run, since there is no HEAD result to
     compare it against.
 
-    Benchmarks that regress in the first pass are measured once more, both
-    sides again, restricted to exactly those benchmark ids. Between-process
-    variance on large inputs dwarfs criterion's within-run interval, and a
-    swing that does not reproduce on the spot is not a regression. The rerun
-    costs time proportional to the number of flagged rows, nothing when there
-    are none.
+    First-pass regressions get up to four current-first reruns, filtered to those IDs.
+    A clean comparison ends confirmation. Earlier attempts remain in artifacts.
+
+    `force_run` runs targets even when their binaries are identical.
 
     Returns the ancestor, current, and rerun failures, then the targets
-    skipped for identical binaries. A rerun failure is not a failure of the
-    commit under test: the flagged rows keep their first-pass verdict.
+    skipped for identical binaries. Current-side failures also fail the step.
     """
     ancestor_by_key = {(b.package, b.name): b for b in ancestor_built}
     ancestor_target_by_key = {(t.package, t.name): t for t in ancestor_targets}
@@ -431,7 +427,8 @@ def run_benches(
         ancestor_digest = loaded_image_digest(ancestor_bin.executable, scratch)
         head_digest = loaded_image_digest(head_bin.executable, scratch)
         if (
-            ancestor_digest is not None
+            not force_run
+            and ancestor_digest is not None
             and head_digest is not None
             and ancestor_digest == head_digest
         ):
@@ -455,35 +452,45 @@ def run_benches(
             current_failures.append(TargetFailure(head_target_by_key[key], head_rc))
         if ancestor_rc is not None or head_rc is not None:
             continue
-        regressed = [
-            r.id
-            for r in compare(target_home, threshold).results
-            if r.verdict == Verdict.REGRESSION
-        ]
+        regressed = compare(target_home, threshold).regressions
         if not regressed:
             continue
         # Criterion's positional filter is a regex over the full benchmark
         # id, so an anchored alternation reruns exactly the flagged ids and
         # nothing else.
-        pattern = "^(?:" + "|".join(re.escape(id) for id in regressed) + ")$"
-        ancestor_rc, head_rc = run_pair(
-            ancestor_bin,
-            head_bin,
-            env,
-            results_root / RERUN / head_bin.package / head_bin.name,
-            [pattern],
-            f", confirming {len(regressed)} regression(s)",
-            header_suffix,
-        )
-        for rc in (ancestor_rc, head_rc):
-            if rc is not None:
-                rerun_failures.append(TargetFailure(head_target_by_key[key], rc))
+        pattern = "^(?:" + "|".join(re.escape(r.id) for r in regressed) + ")$"
+        home = results_root / RERUN / Path(*key)
+        for attempt in range(4):
+            if home.exists():
+                saved = results_root / "attempts" / str(attempt) / Path(*key)
+                saved.parent.mkdir(parents=True, exist_ok=True)
+                home.rename(saved)
+            head_rc, ancestor_rc = run_pair(
+                head_bin,
+                ancestor_bin,
+                env,
+                home,
+                [pattern],
+                f", confirming {len(regressed)} regression(s)",
+                header_suffix,
+                baseline="current",
+            )
+            for rc in (ancestor_rc, head_rc):
+                if rc is not None:
+                    rerun_failures.append(TargetFailure(head_target_by_key[key], rc))
+            if head_rc is not None:
+                current_failures.append(TargetFailure(head_target_by_key[key], head_rc))
+            if ancestor_rc is not None or head_rc is not None:
+                break
+            if not compare(home, threshold, current_first=True).has_regressions:
+                break
     return ancestor_failures, current_failures, rerun_failures, identical
 
 
 def render_report(
     ancestor: str | None,
     threshold: float,
+    host: str,
     report: CompareReport,
     ancestor_failures: list[TargetFailure],
     current_failures: list[TargetFailure],
@@ -500,6 +507,7 @@ def render_report(
         )
     else:
         sections.append("Ancestor run skipped, no comparison performed")
+    sections.append(f"Host: {host}")
     if current_failures:
         sections.append(
             "Bench targets failing on the current commit:\n"
@@ -553,7 +561,7 @@ def render_report(
 def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     parser.add_argument(
         "--ancestor",
-        help="commit to compare against, used as given, defaults to the merge base in a PR and the latest release tag otherwise, never older than the bench baseline",
+        help="commit to compare against, used as given, defaults to the PR merge base (clamped to the bench baseline) or the latest release tag otherwise",
     )
     parser.add_argument(
         "--threshold",
@@ -604,11 +612,30 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     head = spawn.capture(["git", "rev-parse", "HEAD"], cwd=MZ_ROOT).strip()
     ancestor: str | None = None
     unchanged: list[str] = []
+    force_run = False
     if not args.skip_ancestor:
         ancestor = args.ancestor or resolve_ancestor()
         assert ancestor is not None
         print(f"--- Comparing against ancestor {ancestor}")
-        unchanged = unchanged_packages(ancestor, head, shard_packages)
+        force_run = bool(
+            spawn.capture(
+                [
+                    "git",
+                    "diff",
+                    "--name-only",
+                    "--no-renames",
+                    ancestor,
+                    head,
+                    "--",
+                    *HARNESS_INPUTS,
+                ],
+                cwd=MZ_ROOT,
+            ).strip()
+        )
+        if force_run:
+            print("--- Benchmark harness changed, building and running all targets")
+        else:
+            unchanged = unchanged_packages(ancestor, head, shard_packages)
     # The prefilter is a prediction the identical-binary check can confirm or
     # refute, but only if the predicted-unchanged packages get built. Pull
     # requests and local runs take the saving, scheduled runs pay for the
@@ -649,6 +676,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     # embeds the result, so without a fixed value the two checkouts always
     # differ, which also defeats the skip. The dummy build info uses all zeros.
     env["MZ_DEV_BUILD_SHA"] = "0" * 40
+    env.setdefault("MZ_BENCH_MEASUREMENT", "instructions")
 
     # Cargo derives a unit's hash from absolute paths, so the ancestor and
     # current checkouts must build at the same checkout path and the same
@@ -777,6 +805,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
                 env,
                 results_root,
                 args.threshold,
+                force_run=force_run,
             )
             ancestor_failures = ancestor_build_failures + ancestor_run_failures
             current_failures = current_build_failures + current_run_failures
@@ -801,11 +830,12 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
 
     report = confirm(
         compare(results_root / FIRST_PASS, args.threshold),
-        compare(results_root / RERUN, args.threshold),
+        compare(results_root / RERUN, args.threshold, current_first=True),
     )
     markdown = render_report(
         ancestor,
         args.threshold,
+        describe_host(),
         report,
         ancestor_failures,
         current_failures,
@@ -820,15 +850,30 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
     print("+++ Results")
     print(markdown)
 
-    failed = report.has_regressions or bool(current_failures) or bool(mispredicted)
+    errors = failure_details(report, len(current_failures), mispredicted)
     if buildkite.is_in_buildkite():
-        buildkite.add_annotation(
-            "error" if failed else "info",
-            f"Cargo bench results ({', '.join(shard_packages)})",
-            markdown,
-            # `bin/ci-annotate-errors` posts under the job's style-named
-            # context (`error` or `info`) and would otherwise replace this table.
-            context="cargo-bench",
+        title = ", ".join(shard_packages)
+        retry_count = int(os.getenv("BUILDKITE_RETRY_COUNT", "0"))
+        if retry_count > 0:
+            title += f" (retry #{retry_count})"
+        if errors:
+            title += " [failed]"
+        annotation = (
+            f"\n\n<details><summary>{title}</summary>\n\n"
+            f"{buildkite.truncate_annotation_str(markdown)}\n\n</details>\n\n"
+        )
+        annotate_cmd = [
+            "buildkite-agent",
+            "annotate",
+            "--context=cargo-bench",
+            "--append",
+        ]
+        # Only failures set the shared style so passing shards preserve it.
+        if errors:
+            annotate_cmd.append("--style=error")
+        spawn.runv(
+            annotate_cmd,
+            stdin=annotation.encode(),
         )
         try:
             spawn.runv(
@@ -847,14 +892,7 @@ def workflow_default(c: Composition, parser: WorkflowArgumentParser) -> None:
         except subprocess.CalledProcessError as e:
             print(f"^^^ +++ uploading criterion reports failed: {e}")
 
-    if current_failures:
-        raise RuntimeError(
-            f"{len(current_failures)} bench target(s) failed on the current commit"
-        )
-    if report.has_regressions:
-        regressions = [r.id for r in report.results if r.verdict == Verdict.REGRESSION]
-        raise RuntimeError(f"benchmark regressions: {', '.join(regressions)}")
-    if mispredicted:
-        raise RuntimeError(
-            f"closure prefilter predicted unchanged but binaries differ: {', '.join(mispredicted)}"
+    if errors:
+        raise FailedTestExecutionError(
+            errors, error_summary="\n".join(error.message for error in errors)
         )

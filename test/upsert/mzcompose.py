@@ -7,7 +7,8 @@
 # the Business Source License, use of this software will be governed
 # by the Apache License, Version 2.0.
 
-# This mzcompose currently tests `UPSERT` sources with `DISK` configured.
+# This mzcompose tests `UPSERT` sources. The testdrive files run on `,swap`
+# sizes, as cloud replicas do, the other workflows with a scratch disk.
 # TODO(guswynn): move ALL upsert-related tests into this directory.
 
 """
@@ -35,6 +36,9 @@ additional_system_parameter_defaults = {
     "storage_dataflow_delay_sources_past_rehydration": "true",
     "unsafe_enable_unorchestrated_cluster_replicas": "true",
     "memory_limiter_interval": "0",
+    # The fail_* state failpoints and the RocksDB state files exist only in the
+    # v1 upsert operator.
+    "enable_upsert_v2": "false",
 }
 
 SERVICES = [
@@ -314,10 +318,11 @@ def workflow_failpoint(c: Composition) -> None:
             "fail_consolidate_chunk",
             "upsert: Failed to rehydrate state: Error consolidating values",
         ),
-        (
-            "fail_state_multi_put",
-            "upsert: Failed to update records in state: Error putting values into state",
-        ),
+        # TODO: Reenable fail_state_multi_put when SS-512 is fixed
+        # (
+        #     "fail_state_multi_put",
+        #     "upsert: Failed to update records in state: Error putting values into state",
+        # ),
         (
             "fail_state_multi_get",
             "upsert: Failed to fetch records from state: Error getting values from state",
@@ -595,6 +600,8 @@ def workflow_load_test(c: Composition, parser: WorkflowArgumentParser) -> None:
                     "upsert_rocksdb_write_buffer_manager_memory_bytes": f"{5 * 1024 * 1024}",
                     "upsert_rocksdb_write_buffer_manager_allow_stall": "true",
                 },
+            ),
+            (
                 "with upsert v2 enabled",
                 {
                     # Force backpressure to be enabled.

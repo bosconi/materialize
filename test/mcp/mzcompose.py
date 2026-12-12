@@ -46,6 +46,15 @@ def post_mcp(c: Composition, endpoint: str, body: dict) -> requests.Response:
     return requests.post(mcp_url(c, endpoint), json=body)
 
 
+def tool_error_text(body: dict) -> str:
+    """Returns the message of a failed tool run, which is a result with
+    `isError` set, not a JSON-RPC error."""
+    assert "error" not in body, f"expected an isError result: {body}"
+    result = body["result"]
+    assert result["isError"], f"expected isError: {body}"
+    return result["content"][0]["text"]
+
+
 # -- tests --------------------------------------------------------------------
 
 
@@ -188,8 +197,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
+        tool_error_text(r.json())
 
     # -- developer: pg_catalog and information_schema -------------------------
 
@@ -246,9 +254,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
-        assert "non-system tables" in body["error"]["message"]
+        assert "non-system objects" in tool_error_text(r.json())
 
     with c.test_case("developer_reject_multi_statement"):
         r = post_mcp(
@@ -263,9 +269,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
-        assert "Only one query" in body["error"]["message"]
+        assert "Only one query" in tool_error_text(r.json())
 
     with c.test_case("developer_reject_schema_squatting"):
         r = post_mcp(
@@ -280,9 +284,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
-        assert "non-system tables" in body["error"]["message"]
+        assert "non-system objects" in tool_error_text(r.json())
 
     with c.test_case("developer_reject_mixed_tables"):
         r = post_mcp(
@@ -299,9 +301,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
-        assert "non-system tables" in body["error"]["message"]
+        assert "non-system objects" in tool_error_text(r.json())
 
     with c.test_case("developer_reject_empty_query"):
         r = post_mcp(
@@ -316,9 +316,7 @@ def workflow_endpoints(c: Composition) -> None:
             ),
         )
         assert r.status_code == 200
-        body = r.json()
-        assert "error" in body
-        assert "Empty query" in body["error"]["message"]
+        assert "Empty query" in tool_error_text(r.json())
 
     # -- developer: wrong endpoint -------------------------------------------
 
@@ -445,6 +443,7 @@ def workflow_endpoints(c: Composition) -> None:
                 FROM mz_internal.mz_recent_activity_log
                 WHERE application_name = 'mz_mcp_agents'
                   AND sql ILIKE '%dex27_routed_mv%'
+                  AND sql NOT ILIKE '%mz_mcp_data_products%'
                   AND finished_status = 'success'
                 ORDER BY began_at DESC
                 LIMIT 1
@@ -580,10 +579,8 @@ def workflow_endpoints(c: Composition) -> None:
                 req_id=2803,
             ),
         )
-        body = r.json()
-        assert (
-            "error" in body
-        ), "explicit override to a cluster without USAGE should still fail loudly"
+        # An explicit override to a cluster without USAGE still fails loudly.
+        tool_error_text(r.json())
 
         # Tidy up the role default so it does not leak into later cases.
         c.sql(
@@ -600,7 +597,7 @@ def workflow_endpoints(c: Composition) -> None:
     # tool accepts an optional `cluster_replica` for this. Verify the three
     # observable behaviors: untargeted EXPLAIN ANALYZE fails and names the
     # remedy, a pinned one succeeds, and a nonexistent replica surfaces a
-    # clean ExecutionError.
+    # clean execution error.
 
     with c.test_case("developer_query_cluster_replica_pinning"):
         c.sql(
@@ -639,14 +636,10 @@ def workflow_endpoints(c: Composition) -> None:
                 "sql_query": "EXPLAIN ANALYZE CLUSTER MEMORY",
             },
         )
-        err = body.get("error")
-        assert err is not None, (
-            "untargeted EXPLAIN ANALYZE on a 2-replica cluster should fail, "
-            f"but got: {body}"
-        )
+        message = tool_error_text(body)
         assert (
-            "log source reads must target a replica" in err["message"].lower()
-        ), f"error should mention replica targeting: {err['message']!r}"
+            "log source reads must target a replica" in message.lower()
+        ), f"error should mention replica targeting: {message!r}"
 
         # Pinned to r1, the same read succeeds.
         body = qar136_query(
@@ -664,7 +657,7 @@ def workflow_endpoints(c: Composition) -> None:
         ), f"unexpected content: {content}"
 
         # A nonexistent replica surfaces the SQL layer's error as a clean
-        # ExecutionError rather than anything worse.
+        # execution error rather than anything worse.
         body = qar136_query(
             2902,
             {
@@ -673,17 +666,16 @@ def workflow_endpoints(c: Composition) -> None:
                 "sql_query": "EXPLAIN ANALYZE CLUSTER MEMORY",
             },
         )
-        err = body.get("error")
-        assert err is not None, f"nonexistent replica should fail, but got: {body}"
-        assert (
-            err["data"]["error_type"] == "ExecutionError"
-        ), f"unexpected error_type: {err}"
+        message = tool_error_text(body)
+        assert message.startswith(
+            "Query execution failed:"
+        ), f"unexpected error: {message!r}"
 
         # Replica pinning is not part of the agent surface. The agent `query`
         # dispatch arm drops `cluster_replica`, so supplying one there is
         # silently accepted-and-ignored rather than honored or rejected. If it
         # were honored, this nonexistent replica would fail with an
-        # ExecutionError. Because it is dropped, the plain read succeeds. A plain
+        # execution error. Because it is dropped, the plain read succeeds. A plain
         # SELECT does not need replica targeting, so success here proves the pin
         # was never applied.
         r = post_mcp(
@@ -962,6 +954,38 @@ def workflow_endpoints(c: Composition) -> None:
             "hydrated_replica_count": 0,
         }, f"expected zero-replica hydration, got: {hydration}"
 
+    with c.test_case("agent_get_data_product_details_hidden_index_cluster"):
+        # DEX-71: the only index sits on a zero-replica cluster the user has
+        # no USAGE on, so reads fall back to persist and hydration must follow
+        # the MV's own cluster, eventually reporting hydrated=true.
+        c.sql(
+            """
+            DROP MATERIALIZED VIEW IF EXISTS public.test_hydration_hidden_mv;
+            DROP CLUSTER IF EXISTS test_hydration_hidden;
+            CREATE CLUSTER test_hydration_hidden REPLICAS ();
+            CREATE MATERIALIZED VIEW public.test_hydration_hidden_mv IN CLUSTER quickstart
+                AS SELECT 1::int AS id;
+            CREATE INDEX test_hydration_hidden_idx IN CLUSTER test_hydration_hidden
+                ON public.test_hydration_hidden_mv (id);
+            GRANT SELECT ON public.test_hydration_hidden_mv TO anonymous_http_user;
+            """,
+            user="mz_system",
+            port=6877,
+            print_statement=False,
+        )
+
+        object_name = '"materialize"."public"."test_hydration_hidden_mv"'
+        deadline = time.monotonic() + 30
+        last = {}
+        while time.monotonic() < deadline:
+            last = hydration_for(object_name)
+            if last["hydrated"]:
+                break
+            time.sleep(0.5)
+        assert (
+            last.get("hydrated") is True and last["replica_count"] >= 1
+        ), f"expected the MV cluster's hydration within 30s, last: {last}"
+
     with c.test_case("agent_mcp_data_product_details_view_sql"):
         # The hydration column should also be queryable directly via SQL,
         # not just through MCP. This locks in the catalog surface so users
@@ -992,11 +1016,10 @@ def workflow_restrict_to_user_objects_startup_append_bypass(c: Composition) -> N
     empty `resolved_ids`, silently skipping the system-catalog guard. Same
     bug class as the SHOW fix in #36543.
 
-    `EXPLAIN TIMESTAMP` is the reliable vector — it reaches `sequence_plan`
-    and its raw plan depends on `mz_sessions`. The deferral fires only on the
-    *first* `mz_sessions` reference in a session, so the same statement is
-    correctly blocked once the wait future is cleared; we use that for a
-    differential check.
+    `EXPLAIN TIMESTAMP` over `mz_sessions` is the vector. Only the *first*
+    `mz_sessions` reference in a session waits for the startup append, so
+    comparing the first and the second reference checks that the wait does
+    not bypass the guard.
     """
     c.up("materialized")
 
@@ -1035,27 +1058,28 @@ def workflow_restrict_to_user_objects_startup_append_bypass(c: Composition) -> N
 
     with c.test_case("explain_timestamp_first_statement_blocked"):
         cur = fresh_cursor()
-        # First reference: deferred for the startup append, then resumed.
+        # First reference: waits for the startup append.
         first = run(cur, BYPASS)
-        # Second reference: wait future already cleared, no deferral.
+        # Second reference: the append has completed, nothing waits.
         second = run(cur, BYPASS)
 
         # Control: holds on both builds; proves the restriction works and that
         # the statement's resolved_ids carry mz_sessions.
         assert RESTRICTED in second, (
-            "non-deferred EXPLAIN TIMESTAMP over mz_sessions should be blocked, "
+            "EXPLAIN TIMESTAMP over mz_sessions after the startup append should be "
+            "blocked, "
             f"got: {second!r}"
         )
 
-        # Regression: fails on the buggy build, passes once `DeferredPlan`
-        # carries `resolved_ids` into the resumed `check_plan`.
+        # Regression: the guard must also hold for the statement that waits.
         assert RESTRICTED in first, (
-            f"deferred EXPLAIN TIMESTAMP bypassed restrict_to_user_objects, "
+            f"EXPLAIN TIMESTAMP waiting for the startup append bypassed "
+            f"restrict_to_user_objects, "
             f"got: {first!r}"
         )
 
     with c.test_case("non_required_builtin_blocked_as_first_statement"):
-        # mz_roles is not a REQUIRED_BUILTIN_TABLE, so no deferral fires —
+        # mz_roles is not a REQUIRED_BUILTIN_TABLE, so nothing waits. It is
         # blocked even as the first statement.
         outcome = run(
             fresh_cursor(),
@@ -1066,7 +1090,7 @@ def workflow_restrict_to_user_objects_startup_append_bypass(c: Composition) -> N
             f"got: {outcome!r}"
         )
 
-    with c.test_case("frontend_peek_path_not_vulnerable"):
+    with c.test_case("select_not_vulnerable"):
         # SELECT uses the frontend peek path, which runs the RBAC check before
         # awaiting the startup appends. Pins that SELECT is not a bypass vector.
         outcome = run(fresh_cursor(), "SELECT * FROM mz_internal.mz_sessions")
@@ -1086,12 +1110,8 @@ def workflow_restrict_to_user_objects_startup_append_bypass(c: Composition) -> N
         assert rows[0][0] == "restricted_agent", rows
 
     with c.test_case("unrestricted_role_first_statement_succeeds"):
-        # Positive control on the resume path: an unrestricted role running
-        # the same deferred statement as its first statement must succeed,
-        # not error. If `DeferredPlan` now carries `resolved_ids` correctly
-        # the resumed `rbac::check_plan` returns Ok (no `restrict_to_user_objects`
-        # to enforce), and the EXPLAIN TIMESTAMP plan flows through. A
-        # regression here would mean we broke the non-restricted deferral path.
+        # Positive control: an unrestricted role running the same statement as
+        # its first statement, which waits for the startup append, must succeed.
         cur = c.sql_cursor(user="materialize", port=6875, reuse_connection=False)
         outcome = run(cur, BYPASS)
         assert outcome.startswith("ok:"), (
@@ -1286,9 +1306,7 @@ def workflow_parser_statement_size_limit_bypass(c: Composition) -> None:
             c, endpoint, jsonrpc("tools/call", {"name": tool, "arguments": arguments})
         )
         assert r.status_code == 200, f"{r.status_code}: {r.text}"
-        err = r.json().get("error")
-        assert err is not None, f"oversized input should be rejected: {r.text[:500]}"
-        return err["message"]
+        return tool_error_text(r.json())
 
     with c.test_case("sql_http_endpoint_enforces_size_limit"):
         # Control: the reference SQL path rejects it with the guard, on any build.

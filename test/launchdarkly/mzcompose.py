@@ -158,7 +158,7 @@ def workflow_default(c: Composition) -> None:
                 external_metadata_store=True,
             )
         ):
-            c.up("materialized")
+            start_with_synced_flag(c)
             c.testdrive("\n".join(["> SHOW max_result_size", "2GB"]))
             c.stop("materialized")
 
@@ -275,6 +275,57 @@ def workflow_default(c: Composition) -> None:
             pass  # ignore exceptions on cleanup
 
 
+def start_with_synced_flag(c: Composition) -> None:
+    """Start Materialize until boot sync observes the test flag's enabled value."""
+    deadline = monotonic() + 120
+    while True:
+        c.up("materialized")
+        actual = c.sql_query("SHOW max_result_size", reuse_connection=False)[0][0]
+        if actual == "2GB":
+            return
+        if actual != "1GB" or monotonic() >= deadline:
+            raise UIError(f"Boot sync expected max_result_size=2GB, got {actual}")
+        # A fresh SDK stream can see stale targeting after the readiness probe.
+        # With no sync loop, a restart is needed to re-evaluate the flag.
+        print("Boot sync read stale max_result_size=1GB, restarting Materialize")
+        c.stop("materialized")
+
+
+def start_with_synced_scoped_flags(c: Composition) -> None:
+    """Start Materialize until a sync tick has applied the scoped flags' rules.
+
+    `ld_canary` was created in a boot without LaunchDarkly, so only a sync tick
+    that evaluates the test's targeting rules writes its override rows.
+    """
+    canary_rows = (
+        "SELECT"
+        " (SELECT count(*) FROM mz_internal.mz_cluster_system_parameters p"
+        " JOIN mz_clusters c ON c.id = p.cluster_id"
+        f" WHERE p.name = '{OPTIMIZER_PARAM}' AND c.name = 'ld_canary')"
+        " + (SELECT count(*) FROM mz_internal.mz_replica_system_parameters p"
+        " JOIN mz_cluster_replicas cr ON cr.id = p.replica_id"
+        " JOIN mz_clusters c ON c.id = cr.cluster_id"
+        f" WHERE p.name = '{LGALLOC_PARAM}' AND c.name = 'ld_canary')"
+    )
+    deadline = monotonic() + 120
+    while True:
+        c.up("materialized")
+        # The first tick fires right after boot. The slack is for its catalog
+        # transaction to reach the introspection relations.
+        tick_deadline = monotonic() + 10
+        while monotonic() < tick_deadline:
+            if c.sql_query(canary_rows, reuse_connection=False)[0][0] == 2:
+                return
+            sleep(1)
+        if monotonic() >= deadline:
+            raise UIError("Sync tick did not apply the scoped flags to ld_canary")
+        # A fresh SDK stream can see stale targeting after the readiness probe.
+        # The caller's sync interval rules out a second tick, so a restart is
+        # needed to re-evaluate the flags.
+        print("Sync tick read stale scoped targeting, restarting Materialize")
+        c.stop("materialized")
+
+
 def run_scoped_feature_flag_cases(
     c: Composition, ld_client: "LaunchDarklyClient"
 ) -> None:
@@ -327,7 +378,9 @@ def run_scoped_feature_flag_cases(
         #     not, by itself, a cluster opinion. Only a *differing* value is.
         optimizer_rules = [
             context_rule("cluster", "is_builtin", ["true"], 1),
-            context_rule("cluster", "cluster_name", ["ld_role", "ld_sync"], 1),
+            context_rule(
+                "cluster", "cluster_name", ["ld_role", "ld_sync", "ld_canary"], 1
+            ),
             context_rule("cluster", "cluster_name", ["quickstart"], 0),
         ]
         ld_client.create_flag(
@@ -473,6 +526,10 @@ def run_scoped_feature_flag_cases(
                         "mz_catalog_server true",
                         f"> SELECT cr.name, p.value FROM mz_internal.mz_replica_system_parameters p JOIN mz_cluster_replicas cr ON cr.id = p.replica_id JOIN mz_clusters c ON c.id = cr.cluster_id WHERE p.name = '{LGALLOC_PARAM}' AND c.name IN ('ld_legacy', 'quickstart') ORDER BY c.name",
                         "r1 false",
+                        # Created here because this boot has no frontend to give
+                        # it override rows. See `start_with_synced_scoped_flags`.
+                        "$ postgres-execute connection=mz_system",
+                        "CREATE CLUSTER ld_canary SIZE 'scale=1,workers=1,legacy'",
                     ]
                 )
             )
@@ -498,7 +555,7 @@ def run_scoped_feature_flag_cases(
             external_metadata_store=True,
         )
         with c.override(slow_mz):
-            c.up("materialized")
+            start_with_synced_scoped_flags(c)
             c.testdrive(
                 "\n".join(
                     [
@@ -666,20 +723,34 @@ class LaunchDarklyClient:
         # `environments` is optional in the response model, but the patched flag
         # always carries its environment configurations.
         assert flag.environments is not None
+        configuration = flag.environments[self.environment_key]
+        targeting: dict[str, Any] = {}
+        if on is not None:
+            targeting["on"] = on
+        if contextTargets is not None:
+            targeting["contextTargets"] = [
+                target.to_dict() for target in configuration.context_targets or []
+            ]
+        if rules is not None:
+            targeting["rules"] = rules
         self.wait_for_propagation(
-            feature_flag_key, flag.environments[self.environment_key].version
+            feature_flag_key,
+            configuration.version,
+            targeting,
         )
         return flag
 
-    def wait_for_propagation(self, feature_flag_key: str, version: int) -> None:
+    def wait_for_propagation(
+        self, feature_flag_key: str, version: int, targeting: dict[str, Any]
+    ) -> None:
         """Probe fresh SDK stream snapshots until one contains the updated flag."""
         assert LAUNCHDARKLY_SDK_KEY is not None
         # A successful management API write does not imply SDK visibility. In
         # particular, the boot-only assertion has no sync loop to repair a stale
         # initial read. Probe the same initial snapshot endpoint that boot uses,
         # not the polling endpoint or later patches on an already-open stream.
-        # These versions are environment-specific, not the flag's top-level
-        # management API version.
+        # SDK and management API versions can differ, so a version check alone
+        # can accept stale targeting. Compare the requested targeting fields too.
         deadline = monotonic() + 120
         observed: int | str | None = "no snapshot"
         while monotonic() < deadline:
@@ -711,14 +782,22 @@ class LaunchDarklyClient:
                             snapshot_version = (
                                 flag["version"] if flag is not None else None
                             )
-                            observed = snapshot_version
+                            targeting_matches = flag is not None and matches_targeting(
+                                flag, targeting
+                            )
+                            observed = (
+                                f"version {snapshot_version}, "
+                                f"targeting matches: {targeting_matches}"
+                            )
                             if (
                                 snapshot_version is not None
                                 and snapshot_version >= version
+                                and targeting_matches
                             ):
                                 print(
                                     f"SDK snapshot contains {feature_flag_key} version "
-                                    f"{observed} (wanted {version})"
+                                    f"{snapshot_version} with updated targeting "
+                                    f"(wanted version >= {version})"
                                 )
                                 return
                             break
@@ -731,10 +810,31 @@ class LaunchDarklyClient:
             sleep(1)
         raise UIError(
             f"SDK propagation timed out for {feature_flag_key}: "
-            f"expected version >= {version}, last observed {observed}"
+            f"expected version >= {version} with updated targeting, "
+            f"last observed {observed}"
         )
 
     def delete_flag(self, feature_flag_key: str) -> Any:
         with launchdarkly_api.ApiClient(self.configuration) as api_client:
             api = feature_flags_api.FeatureFlagsApi(api_client)
             return api.delete_feature_flag(self.project_key, feature_flag_key)
+
+
+def matches_targeting(actual: Any, expected: Any) -> bool:
+    """Match requested targeting fields in an SDK flag."""
+    # NOTE: SDK payloads can omit false clause negation and empty targeting lists.
+    if isinstance(expected, dict):
+        return isinstance(actual, dict) and all(
+            matches_targeting(
+                actual.get(key, False if key == "negate" else None), value
+            )
+            for key, value in expected.items()
+        )
+    if isinstance(expected, list):
+        actual = [] if actual is None else actual
+        return (
+            isinstance(actual, list)
+            and len(actual) == len(expected)
+            and all(matches_targeting(a, e) for a, e in zip(actual, expected))
+        )
+    return actual == expected

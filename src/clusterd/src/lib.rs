@@ -138,6 +138,15 @@ struct Args {
     #[clap(long, env = "SCRATCH_DIRECTORY", value_name = "PATH")]
     scratch_directory: Option<PathBuf>,
 
+    /// A file of PEM-encoded CA certificates that outbound TLS connections
+    /// trust in addition to the system's CAs.
+    #[clap(long, env = "ADDITIONAL_TRUST_BUNDLE", value_name = "PATH")]
+    additional_trust_bundle: Option<PathBuf>,
+
+    /// The replica runs without swap.
+    #[clap(long)]
+    no_swap: bool,
+
     /// Memory limit (bytes) of the cluster replica, if known.
     ///
     /// The limit is expected to be enforced by the orchestrator. The clusterd process only uses it
@@ -216,10 +225,21 @@ pub fn main() {
         }
     }
 
-    let args = cli::parse_args(CliConfig {
+    let args: Args = cli::parse_args(CliConfig {
         env_prefix: Some("CLUSTERD_"),
         enable_version_flag: true,
     });
+
+    if let Some(path) = &args.additional_trust_bundle {
+        // SAFETY: as for `CLUSTERD_PROCESS` above, no threads exist yet. The
+        // Tokio runtime is built below.
+        if let Err(err) = unsafe { mz_tls_util::install_additional_trust_bundle(path) } {
+            panic!(
+                "clusterd: fatal: installing additional trust bundle: {}",
+                err.display_with_causes()
+            );
+        }
+    }
 
     let ncpus_useful = usize::max(1, std::cmp::min(num_cpus::get(), num_cpus::get_physical()));
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -268,6 +288,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
     emit_boot_diagnostics!(&BUILD_INFO);
 
     mz_alloc::register_metrics_into(&metrics_registry).await;
+    mz_timely_util::pool_config::set_heap_source(mz_alloc::heap_resident_bytes);
     mz_metrics::register_metrics_into(
         &metrics_registry,
         mz_dyncfgs::all_dyncfgs(),
@@ -444,11 +465,16 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
             ComputeInstanceContext {
                 scratch_directory: args.scratch_directory.clone(),
                 worker_core_affinity: args.worker_core_affinity,
+                swap_available: !args.no_swap,
                 connection_context: connection_context.clone(),
             },
             SYSTEM_TIME.clone(),
             connection_context,
-            StorageInstanceContext::new(args.scratch_directory, args.announce_memory_limit),
+            StorageInstanceContext::new(
+                args.scratch_directory,
+                args.announce_memory_limit,
+                !args.no_swap,
+            ),
         )
         .await?;
 
@@ -499,7 +525,11 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
         Arc::clone(&tracing_handle),
         SYSTEM_TIME.clone(),
         connection_context.clone(),
-        StorageInstanceContext::new(args.scratch_directory.clone(), args.announce_memory_limit),
+        StorageInstanceContext::new(
+            args.scratch_directory.clone(),
+            args.announce_memory_limit,
+            !args.no_swap,
+        ),
     )
     .await?;
     info!(
@@ -530,6 +560,7 @@ async fn run(args: Args) -> Result<(), anyhow::Error> {
         ComputeInstanceContext {
             scratch_directory: args.scratch_directory,
             worker_core_affinity: args.worker_core_affinity,
+            swap_available: !args.no_swap,
             connection_context,
         },
     )

@@ -534,6 +534,52 @@ impl Type {
         Type::from_oid_and_typmod(oid, -1)
     }
 
+    /// The type with OID `oid`, for every OID a builtin type carries.
+    ///
+    /// [`Type::from_oid`] accepts only the OIDs `rust-postgres` knows, so this
+    /// adds Materialize's own types. `None` for a pseudo-type with no wire
+    /// type, such as `list`, `map` and `anyelement`. `record` is a
+    /// [`Type::Record`] without fields.
+    pub fn from_builtin_oid(oid: u32) -> Option<Type> {
+        let typ = match oid {
+            oid::TYPE_NAME_OID => Type::Name,
+            oid::TYPE_NAME_ARRAY_OID => Type::Array(Box::new(Type::Name)),
+            o if o == postgres_types::Type::ACLITEM.oid() => Type::AclItem,
+            o if o == postgres_types::Type::ACLITEM_ARRAY.oid() => {
+                Type::Array(Box::new(Type::AclItem))
+            }
+            oid::TYPE_UINT2_OID => Type::UInt2,
+            oid::TYPE_UINT2_ARRAY_OID => Type::Array(Box::new(Type::UInt2)),
+            oid::TYPE_UINT4_OID => Type::UInt4,
+            oid::TYPE_UINT4_ARRAY_OID => Type::Array(Box::new(Type::UInt4)),
+            oid::TYPE_UINT8_OID => Type::UInt8,
+            oid::TYPE_UINT8_ARRAY_OID => Type::Array(Box::new(Type::UInt8)),
+            oid::TYPE_MZ_TIMESTAMP_OID => Type::MzTimestamp,
+            oid::TYPE_MZ_TIMESTAMP_ARRAY_OID => Type::Array(Box::new(Type::MzTimestamp)),
+            oid::TYPE_MZ_ACL_ITEM_OID => Type::MzAclItem,
+            oid::TYPE_MZ_ACL_ITEM_ARRAY_OID => Type::Array(Box::new(Type::MzAclItem)),
+            oid::TYPE_RECORD_OID => Type::Record(vec![]),
+            oid::TYPE_RECORD_ARRAY_OID => Type::Array(Box::new(Type::Record(vec![]))),
+            _ => Type::from_oid(oid).ok()?,
+        };
+        Some(typ)
+    }
+
+    /// The name of the type with OID `oid`.
+    ///
+    /// We use this function such that our builtin relation `mz_catalog.mz_columns`
+    /// can get a type's name from its durably stored `oid` using a SQL scalar function.
+    ///
+    /// TODO(SQL-977): Remove this function by replacing the scalar function with a
+    /// join on `mz_builtin_types`.
+    pub fn name_from_oid(oid: u32) -> Option<&'static str> {
+        match oid {
+            oid::TYPE_LIST_OID => Some(LIST.name()),
+            oid::TYPE_MAP_OID => Some(MAP.name()),
+            _ => Some(Type::from_builtin_oid(oid)?.name()),
+        }
+    }
+
     /// Returns the `Type` corresponding to the provided OID and packed type
     /// modifier ("typmod").
     ///

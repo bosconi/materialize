@@ -142,6 +142,7 @@ pub struct TestHarness {
     metrics_registry: Option<MetricsRegistry>,
     code_version: semver::Version,
     force_builtin_schema_migration: Option<String>,
+    pinned_plans_dir: Option<PathBuf>,
     capture: Option<SharedStorage>,
     pub environment_id: EnvironmentId,
 }
@@ -181,6 +182,7 @@ impl Default for TestHarness {
                             profiling: RouteGroup::Disabled,
                             mcp_agent: RouteGroup::Disabled,
                             mcp_developer: RouteGroup::Disabled,
+                            mcp: RouteGroup::Disabled,
                             console_config: RouteGroup::Enabled(AllowedRoles::Normal),
                         },
                     },
@@ -196,6 +198,7 @@ impl Default for TestHarness {
                             profiling: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                             mcp_agent: RouteGroup::Disabled,
                             mcp_developer: RouteGroup::Disabled,
+                            mcp: RouteGroup::Disabled,
                             console_config: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                         },
                     },
@@ -237,6 +240,10 @@ impl Default for TestHarness {
             // This and startup_log_filter below are both (?) needed to suppress clusterd messages.
             // If we need those in the future, we might need to change both.
             system_parameter_defaults: BTreeMap::from([
+                (
+                    "enable_frontend_transaction_completion".to_string(),
+                    "true".to_string(),
+                ),
                 ("log_filter".to_string(), "error".to_string()),
                 (
                     ENABLE_CLUSTER_RECONFIGURATION_LAG_GATE.name().to_string(),
@@ -256,10 +263,24 @@ impl Default for TestHarness {
             },
             code_version: crate::BUILD_INFO.semver_version(),
             force_builtin_schema_migration: None,
+            pinned_plans_dir: None,
             environment_id: EnvironmentId::for_tests(),
             capture: None,
         }
     }
+}
+
+/// An MCP route group with the listener's `base` policy, falling back to
+/// `NormalAndInternal` if `base` is disabled (e.g. a metrics-only listener).
+fn mcp_route_group(routes: &HttpRoutesEnabled, enabled: bool) -> RouteGroup {
+    if !enabled {
+        return RouteGroup::Disabled;
+    }
+    let roles = routes
+        .base
+        .allowed_roles()
+        .unwrap_or(AllowedRoles::NormalAndInternal);
+    RouteGroup::Enabled(roles)
 }
 
 impl TestHarness {
@@ -372,6 +393,7 @@ impl TestHarness {
                         profiling: RouteGroup::Disabled,
                         mcp_agent: RouteGroup::Disabled,
                         mcp_developer: RouteGroup::Disabled,
+                        mcp: RouteGroup::Disabled,
                         console_config: RouteGroup::Enabled(AllowedRoles::Normal),
                     },
                 },
@@ -387,6 +409,7 @@ impl TestHarness {
                         profiling: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                         mcp_agent: RouteGroup::Disabled,
                         mcp_developer: RouteGroup::Disabled,
+                        mcp: RouteGroup::Disabled,
                         console_config: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                     },
                 },
@@ -431,6 +454,7 @@ impl TestHarness {
                         profiling: RouteGroup::Disabled,
                         mcp_agent: RouteGroup::Disabled,
                         mcp_developer: RouteGroup::Disabled,
+                        mcp: RouteGroup::Disabled,
                         console_config: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                     },
                 },
@@ -446,6 +470,7 @@ impl TestHarness {
                         profiling: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                         mcp_agent: RouteGroup::Disabled,
                         mcp_developer: RouteGroup::Disabled,
+                        mcp: RouteGroup::Disabled,
                         console_config: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                     },
                 },
@@ -505,6 +530,7 @@ impl TestHarness {
                         profiling: RouteGroup::Enabled(AllowedRoles::Internal),
                         mcp_agent: RouteGroup::Disabled,
                         mcp_developer: RouteGroup::Disabled,
+                        mcp: RouteGroup::Disabled,
                         console_config: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                     },
                 },
@@ -520,6 +546,7 @@ impl TestHarness {
                         profiling: RouteGroup::Disabled,
                         mcp_agent: RouteGroup::Disabled,
                         mcp_developer: RouteGroup::Disabled,
+                        mcp: RouteGroup::Disabled,
                         console_config: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                     },
                 },
@@ -553,6 +580,7 @@ impl TestHarness {
                         profiling: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                         mcp_agent: RouteGroup::Disabled,
                         mcp_developer: RouteGroup::Disabled,
+                        mcp: RouteGroup::Disabled,
                         console_config: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                     },
                 },
@@ -568,6 +596,7 @@ impl TestHarness {
                         profiling: RouteGroup::Disabled,
                         mcp_agent: RouteGroup::Disabled,
                         mcp_developer: RouteGroup::Disabled,
+                        mcp: RouteGroup::Disabled,
                         console_config: RouteGroup::Enabled(AllowedRoles::NormalAndInternal),
                     },
                 },
@@ -673,23 +702,16 @@ impl TestHarness {
 
     pub fn with_mcp_routes(mut self, agent: bool, developer: bool) -> Self {
         for config in self.listeners_config.http.values_mut() {
-            // Match the MCP routes to the listener's `base` policy (falling back
-            // to `NormalAndInternal` if `base` is disabled, e.g. a metrics-only
-            // listener), then enable/disable them.
-            let roles = config
-                .routes
-                .base
-                .allowed_roles()
-                .unwrap_or(AllowedRoles::NormalAndInternal);
-            let group = |enabled| {
-                if enabled {
-                    RouteGroup::Enabled(roles)
-                } else {
-                    RouteGroup::Disabled
-                }
-            };
-            config.routes.mcp_agent = group(agent);
-            config.routes.mcp_developer = group(developer);
+            config.routes.mcp_agent = mcp_route_group(&config.routes, agent);
+            config.routes.mcp_developer = mcp_route_group(&config.routes, developer);
+        }
+        self
+    }
+
+    /// Enables the unified `/api/mcp` route on every HTTP listener.
+    pub fn with_mcp_unified_route(mut self) -> Self {
+        for config in self.listeners_config.http.values_mut() {
+            config.routes.mcp = mcp_route_group(&config.routes, true);
         }
         self
     }
@@ -716,6 +738,12 @@ impl TestHarness {
     /// `"evolution"` or `"replacement"`.
     pub fn with_force_builtin_schema_migration(mut self, mechanism: &str) -> Self {
         self.force_builtin_schema_migration = Some(mechanism.into());
+        self
+    }
+
+    /// See [`mz_adapter::Config::pinned_plans_dir`].
+    pub fn with_pinned_plans_dir(mut self, dir: impl Into<PathBuf>) -> Self {
+        self.pinned_plans_dir = Some(dir.into());
         self
     }
 
@@ -843,6 +871,7 @@ impl Listeners {
         let persist_clients =
             PersistClientCache::new(persist_cfg, &metrics_registry, |_, _| persist_pubsub_client);
         let persist_clients = Arc::new(persist_clients);
+        let persist_shutdown = PersistShutdownGuard(Arc::clone(&persist_clients));
         let system_dyncfgs = Arc::clone(&persist_clients.cfg().configs);
 
         let secrets_controller = Arc::clone(&orchestrator);
@@ -856,6 +885,7 @@ impl Listeners {
             config.orchestrator_tracing_cli_args,
         ));
         let tracing_handle = if config.enable_tracing {
+            #[allow(deprecated)]
             let config = TracingConfig::<fn(&tracing::Metadata) -> sentry_tracing::EventFilter> {
                 service_name: "environmentd",
                 stderr_log: StderrLogConfig {
@@ -891,6 +921,7 @@ impl Listeners {
         let catalog_config = CatalogConfig {
             persist_clients: Arc::clone(&persist_clients),
             metrics: Arc::new(mz_catalog::durable::Metrics::new(&MetricsRegistry::new())),
+            skip_audit_log_parts: true,
         };
 
         let inner = self
@@ -973,12 +1004,15 @@ impl Listeners {
                 license_key: ValidatedLicenseKey::for_tests(),
                 external_login_password_mz_system: config.external_login_password_mz_system,
                 force_builtin_schema_migration: config.force_builtin_schema_migration,
+                force_catalog_migration: false,
+                pinned_plans_dir: config.pinned_plans_dir,
             })
             .await?;
 
         Ok(TestServer {
             inner,
             metrics_registry,
+            _persist_shutdown: persist_shutdown,
             _temp_dir: temp_dir,
             _scratch_dir: scratch_dir,
         })
@@ -989,9 +1023,31 @@ impl Listeners {
 pub struct TestServer {
     pub inner: crate::Server,
     pub metrics_registry: MetricsRegistry,
+    // Must drop after `inner`, whose drop joins the coordinator thread. Persist awaits tasks on
+    // its isolated runtime, for example to encode batches, and a task cancelled by the shutdown
+    // never resolves, so the join would hang.
+    _persist_shutdown: PersistShutdownGuard,
     /// The `TempDir`s are saved to prevent them from being dropped, and thus cleaned up too early.
     _temp_dir: Option<TempDir>,
     _scratch_dir: TempDir,
+}
+
+/// Shuts down persist's isolated runtime when dropped.
+struct PersistShutdownGuard(Arc<PersistClientCache>);
+
+impl Drop for PersistShutdownGuard {
+    fn drop(&mut self) {
+        // Dropping persist's isolated runtime doesn't wait for its threads, which can then still
+        // be opening TLS connections to the metadata store when libc's `exit` runs AWS-LC's
+        // destructors. That currently aborts the test process, but might change in the future,
+        // see https://github.com/aws/aws-lc/issues/3818
+        //
+        // The shutdown panics in an asynchronous context, where tests usually drop their
+        // `TestServer`, so it runs on its own thread.
+        std::thread::scope(|s| {
+            s.spawn(|| self.0.shutdown_isolated_runtime(Duration::from_secs(10)));
+        });
+    }
 }
 
 impl TestServer {

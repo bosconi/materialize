@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Id::Local;
 use crate::explain::{HumanizedExpr, HumanizerMode};
-use crate::relation::func::{AggregateFunc, LagLeadType, TableFunc};
+use crate::relation::func::{AggregateFunc, ConstantLagLeadArgs, LagLeadType, TableFunc};
 use crate::row::{RowCollection, RowCollectionIter};
 use crate::scalar::columns::Columns;
 use crate::scalar::func::variadic::{
@@ -1581,22 +1581,48 @@ impl MirRelationExpr {
     where
         Body: FnOnce(&mut IdGen, MirRelationExpr) -> Result<MirRelationExpr, E>,
     {
+        let (get, id) = self.let_get(id_gen);
+        let body = body(id_gen, get)?;
+        Ok(self.let_bind(id, body))
+    }
+
+    /// Returns a `Get` that stands for `self`, and the local id that `Get` refers to. A plan may
+    /// contain the `Get` only inside a `Let` that binds that id to `self`, which
+    /// [`MirRelationExpr::let_bind`] builds. If `self` is already a `Get`, returns a copy of
+    /// `self` and `None`, and no `Let` is needed.
+    ///
+    /// The type of a new `Get` has no unique keys. (Keys carried in the `Get` would compound in
+    /// the types of nested filters with equality predicates over such `Get`s, exponentially in the
+    /// nesting depth, and `NormalizeLets` derives them from the `Let`'s value anyway.)
+    ///
+    /// Usually used together with `let_bind` through [`MirRelationExpr::let_in`].
+    pub fn let_get(&self, id_gen: &mut IdGen) -> (MirRelationExpr, Option<LocalId>) {
         if let MirRelationExpr::Get { .. } = self {
-            // already done
-            body(id_gen, self)
+            (self.clone(), None)
         } else {
             let id = LocalId::new(id_gen.allocate_id());
             let get = MirRelationExpr::Get {
                 id: Id::Local(id),
-                typ: self.typ(),
+                // TODO(SQL-427): Once key inference no longer enumerates key variants, this can
+                // carry `self.typ()` with its keys.
+                typ: ReprRelationType::new(self.typ().column_types),
                 access_strategy: AccessStrategy::UnknownOrLocal,
             };
-            let body = (body)(id_gen, get)?;
-            Ok(MirRelationExpr::Let {
+            (get, Some(id))
+        }
+    }
+
+    /// Wraps `body` in a `Let` that binds `self` to `id`, where `id` is what
+    /// [`MirRelationExpr::let_get`] returned for `self`, and `self` has not changed since. For
+    /// `None`, returns `body`.
+    pub fn let_bind(self, id: Option<LocalId>, body: MirRelationExpr) -> MirRelationExpr {
+        match id {
+            None => body,
+            Some(id) => MirRelationExpr::Let {
                 id,
                 value: Box::new(self),
                 body: Box::new(body),
-            })
+            },
         }
     }
 
@@ -2680,8 +2706,12 @@ impl AggregateExpr {
                 self.on_unique_ranking_window_funcs(input_type, "?dense_rank?")
             }
 
-            // The input type for LagLead is ((OriginalRow, (InputValue, Offset, Default)), OrderByExprs...)
-            AggregateFunc::LagLead { lag_lead, .. } => {
+            // The input type for LagLead is ((OriginalRow, EncodedArgs), OrderByExprs...)
+            AggregateFunc::LagLead {
+                lag_lead,
+                constant_args,
+                ..
+            } => {
                 let tuple = self
                     .expr
                     .clone()
@@ -2705,8 +2735,12 @@ impl AggregateExpr {
                 let encoded_args =
                     tuple.call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(1)));
 
-                let (result_expr, column_name) =
-                    Self::on_unique_lag_lead(lag_lead, encoded_args, lag_lead_return_type.clone());
+                let (result_expr, column_name) = Self::on_unique_lag_lead(
+                    lag_lead,
+                    constant_args.as_ref(),
+                    encoded_args,
+                    lag_lead_return_type.clone(),
+                );
 
                 MirScalarExpr::call_variadic(
                     ListCreate {
@@ -2970,9 +3004,15 @@ impl AggregateExpr {
                             lag_lead,
                             order_by,
                             ignore_nulls: _,
+                            constant_args,
                         } => {
                             assert_eq!(order_by, outer_order_by);
-                            Self::on_unique_lag_lead(lag_lead, args_for_func, return_type_for_func)
+                            Self::on_unique_lag_lead(
+                                lag_lead,
+                                constant_args.as_ref(),
+                                args_for_func,
+                                return_type_for_func,
+                            )
                         }
                         AggregateFunc::FirstValue {
                             window_frame,
@@ -3118,20 +3158,37 @@ impl AggregateExpr {
         )
     }
 
-    /// `on_unique` for `lag` and `lead`
+    /// `on_unique` for `lag` and `lead`. See [`ConstantLagLeadArgs`] for where
+    /// `offset` and `default` live.
     fn on_unique_lag_lead(
         lag_lead: &LagLeadType,
+        constant_args: Option<&ConstantLagLeadArgs>,
         encoded_args: MirScalarExpr,
         return_type: ReprScalarType,
     ) -> (MirScalarExpr, ColumnName) {
-        let expr = encoded_args
-            .clone()
-            .call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(0)));
-        let offset = encoded_args
-            .clone()
-            .call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(1)));
-        let default_value =
-            encoded_args.call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(2)));
+        let (expr, offset, default_value) = match constant_args {
+            Some(ConstantLagLeadArgs {
+                offset,
+                default,
+                default_type,
+            }) => (
+                encoded_args,
+                MirScalarExpr::literal_ok(Datum::Int32(*offset), ReprScalarType::Int32),
+                MirScalarExpr::literal_from_single_element_row(
+                    default.0.clone(),
+                    default_type.clone(),
+                ),
+            ),
+            None => (
+                encoded_args
+                    .clone()
+                    .call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(0))),
+                encoded_args
+                    .clone()
+                    .call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(1))),
+                encoded_args.call_unary(UnaryFunc::RecordGet(scalar_func::RecordGet(2))),
+            ),
+        };
 
         // In this case, the window always has only one element, so if the offset is not null and
         // not zero, the default value should be returned instead.

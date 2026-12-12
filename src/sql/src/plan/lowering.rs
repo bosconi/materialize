@@ -44,6 +44,7 @@ use mz_expr::func::variadic;
 use mz_expr::visit::Visit;
 use mz_expr::{AccessStrategy, AggregateFunc, Columns, MirRelationExpr, MirScalarExpr, func};
 use mz_ore::collections::CollectionExt;
+use mz_ore::soft_panic_or_log;
 use mz_ore::stack::maybe_grow;
 use mz_repr::*;
 
@@ -1074,77 +1075,70 @@ impl HirScalarExpr {
                     // we should just retain a `ScalarExpr::If` expression; the inverse
                     // transformation as above is complicated to recover after the fact,
                     // and we would benefit from not introducing the complexity.
+                    //
+                    // We lower each branch once, against its filtered relation from the
+                    // strategy above, and only then check whether it introduced columns.
+                    // Lowering a branch also lowers the `If`s nested in it, so lowering each
+                    // branch twice (in place to find out, then again for the strategy above)
+                    // would double the work at every nesting level whose branches introduce
+                    // columns, for example in a long CASE with a subquery in its last arm.
 
                     let inner_arity = inner.arity();
                     let cond_expr =
                         cond.applied_to(id_gen, col_map, cte_map, inner, subquery_map, context)?;
-
-                    // Defensive copies, in case we mangle these in decorrelation.
-                    let inner_clone = inner.clone();
-                    let then_clone = then.clone();
-                    let else_clone = els.clone();
-
                     let cond_arity = inner.arity();
-                    let then_expr =
-                        then.applied_to(id_gen, col_map, cte_map, inner, subquery_map, context)?;
-                    let else_expr =
-                        els.applied_to(id_gen, col_map, cte_map, inner, subquery_map, context)?;
 
-                    if cond_arity == inner.arity() {
-                        // If no additional columns were added, we simply return the
-                        // `If` variant with the updated expressions.
+                    // `inner` is bound to `inner_id` only if a branch introduces columns.
+                    let (get_inner, inner_id) = inner.let_get(id_gen);
+
+                    // Restrict to records satisfying `cond_expr` and apply `then` there.
+                    let mut then_inner = get_inner.clone().filter(vec![cond_expr.clone()]);
+                    let then_expr = then.applied_to(
+                        id_gen,
+                        col_map,
+                        cte_map,
+                        &mut then_inner,
+                        subquery_map,
+                        context,
+                    )?;
+
+                    // Restrict to records not satisfying `cond_expr` and apply `els` there.
+                    let mut else_inner = get_inner.filter(vec![SS::call_variadic(
+                        variadic::Or,
+                        vec![
+                            cond_expr.clone().call_binary(SS::literal_false(), func::Eq),
+                            cond_expr.clone().call_is_null(),
+                        ],
+                    )]);
+                    let else_expr = els.applied_to(
+                        id_gen,
+                        col_map,
+                        cte_map,
+                        &mut else_inner,
+                        subquery_map,
+                        context,
+                    )?;
+
+                    if then_inner.arity() == cond_arity && else_inner.arity() == cond_arity {
+                        // Neither branch introduced columns, so both refer only to columns
+                        // of `inner`, which the filtered relations share.
                         SS::If {
                             cond: Box::new(cond_expr),
                             then: Box::new(then_expr),
                             els: Box::new(else_expr),
                         }
                     } else {
-                        // If columns were added, we need a more careful approach, as
-                        // described above. First, we need to de-correlate each of
-                        // the two expressions independently, and apply their cases
-                        // as `MirRelationExpr::Map` operations.
-
-                        *inner = inner_clone.let_in(id_gen, |id_gen, get_inner| {
-                            // Restrict to records satisfying `cond_expr` and apply `then` as a map.
-                            let mut then_inner = get_inner.clone().filter(vec![cond_expr.clone()]);
-                            let then_expr = then_clone.applied_to(
-                                id_gen,
-                                col_map,
-                                cte_map,
-                                &mut then_inner,
-                                subquery_map,
-                                context,
-                            )?;
-                            let then_arity = then_inner.arity();
-                            then_inner = then_inner
-                                .map_one(then_expr)
-                                .project((0..inner_arity).chain(Some(then_arity)).collect());
-
-                            // Restrict to records not satisfying `cond_expr` and apply `els` as a map.
-                            let mut else_inner = get_inner.filter(vec![SS::call_variadic(
-                                variadic::Or,
-                                vec![
-                                    cond_expr.clone().call_binary(SS::literal_false(), func::Eq),
-                                    cond_expr.clone().call_is_null(),
-                                ],
-                            )]);
-                            let else_expr = else_clone.applied_to(
-                                id_gen,
-                                col_map,
-                                cte_map,
-                                &mut else_inner,
-                                subquery_map,
-                                context,
-                            )?;
-                            let else_arity = else_inner.arity();
-                            else_inner = else_inner
-                                .map_one(else_expr)
-                                .project((0..inner_arity).chain(Some(else_arity)).collect());
-
-                            // concatenate the two results.
-                            Ok::<MirRelationExpr, PlanError>(then_inner.union(else_inner))
-                        })?;
-
+                        let then_arity = then_inner.arity();
+                        let then_inner = then_inner
+                            .map_one(then_expr)
+                            .project((0..inner_arity).chain(Some(then_arity)).collect());
+                        let else_arity = else_inner.arity();
+                        let else_inner = else_inner
+                            .map_one(else_expr)
+                            .project((0..inner_arity).chain(Some(else_arity)).collect());
+                        *inner = inner
+                            .take_dangerous()
+                            .let_bind(inner_id, then_inner.union(else_inner));
                         SS::Column(inner_arity, name)
                     }
                 }
@@ -1202,7 +1196,8 @@ impl HirScalarExpr {
                          _subquery_map: &Option<&_>,
                          order_by_mir: Vec<MirScalarExpr>,
                          original_row_record,
-                         original_row_record_type: SqlScalarType| {
+                         original_row_record_type: SqlScalarType,
+                         _mir_aggr_func: &mut AggregateFunc| {
                             let agg_input = MirScalarExpr::call_variadic(
                                 variadic::ListCreate {
                                     elem_type: original_row_record_type.clone(),
@@ -1248,7 +1243,8 @@ impl HirScalarExpr {
                          subquery_map: &Option<&_>,
                          order_by_mir: Vec<MirScalarExpr>,
                          original_row_record,
-                         original_row_record_type| {
+                         original_row_record_type,
+                         mir_aggr_func: &mut AggregateFunc| {
                             // Creates [((OriginalRow, EncodedArgs), OrderByExprs...)]
 
                             // Compute the encoded args for all rows
@@ -1260,6 +1256,11 @@ impl HirScalarExpr {
                                 subquery_map,
                                 context,
                             )?;
+                            let mir_encoded_args = Self::hoist_constant_window_args(
+                                mir_aggr_func,
+                                mir_encoded_args,
+                                &get_inner.typ().column_types,
+                            );
                             let mir_encoded_args_type = mir_encoded_args
                                 .sql_typ(&get_inner.sql_typ().column_types)
                                 .scalar_type;
@@ -1267,7 +1268,8 @@ impl HirScalarExpr {
                             // Build a new record that has two fields:
                             // 1. the original row in a record
                             // 2. the encoded args (which can be either a single value, or a record
-                            //    if the window function has multiple arguments, such as `lag`)
+                            //    if the window function has multiple arguments, such as a `lag`
+                            //    whose `offset` and `default` are not hoisted)
                             let fn_input_record_fields: Box<[_]> =
                                 [original_row_record_type, mir_encoded_args_type]
                                     .iter()
@@ -1374,6 +1376,82 @@ impl HirScalarExpr {
         })
     }
 
+    /// Hoists the constant `offset` and `default` of each `lag`/`lead` in `mir_aggr_func`, a fused
+    /// call's constituents included, into its `constant_args`, see
+    /// [`mz_expr::ConstantLagLeadArgs`]. Returns the arguments that stay encoded per row.
+    ///
+    /// `column_types` are the types of the columns that `encoded_args` refers to.
+    fn hoist_constant_window_args(
+        mir_aggr_func: &mut AggregateFunc,
+        encoded_args: MirScalarExpr,
+        column_types: &[ReprColumnType],
+    ) -> MirScalarExpr {
+        match mir_aggr_func {
+            AggregateFunc::LagLead { constant_args, .. } => {
+                let (value, offset, default) = match &encoded_args {
+                    MirScalarExpr::CallVariadic {
+                        func: mz_expr::VariadicFunc::RecordCreate(_),
+                        exprs,
+                    } if exprs.len() == 3 => (&exprs[0], &exprs[1], &exprs[2]),
+                    _ => {
+                        soft_panic_or_log!("lag/lead arguments are not a 3-field record");
+                        return encoded_args;
+                    }
+                };
+                // Judge the arguments after `reduce`, so that a literal the planner wrapped in a
+                // cast (a default coerced to the value's type) or a constant expression counts.
+                // An argument that reduces to an error stays per row, so the error is raised only
+                // when the input has rows.
+                let mut offset = offset.clone();
+                offset.reduce(column_types);
+                let mut default = default.clone();
+                default.reduce(column_types);
+                let hoisted = match (offset.as_literal(), default.as_literal()) {
+                    (Some(Ok(offset)), Some(Ok(default_datum))) => {
+                        mz_expr::ConstantLagLeadArgs::new(
+                            offset,
+                            default_datum,
+                            default.typ(column_types).scalar_type,
+                        )
+                    }
+                    _ => None,
+                };
+                match hoisted {
+                    Some(hoisted) => {
+                        *constant_args = Some(hoisted);
+                        value.clone()
+                    }
+                    None => encoded_args,
+                }
+            }
+            // Fusion (`transform_hir::fuse_window_functions`) builds the arguments of a fused call
+            // as a record with one field per constituent call, so each field is hoisted against its
+            // own function.
+            AggregateFunc::FusedValueWindowFunc { funcs, .. } => match encoded_args {
+                MirScalarExpr::CallVariadic {
+                    func: mz_expr::VariadicFunc::RecordCreate(record_create),
+                    exprs,
+                } if exprs.len() == funcs.len() => MirScalarExpr::CallVariadic {
+                    func: mz_expr::VariadicFunc::RecordCreate(record_create),
+                    exprs: exprs
+                        .into_iter()
+                        .zip_eq(funcs.iter_mut())
+                        .map(|(expr, func)| {
+                            Self::hoist_constant_window_args(func, expr, column_types)
+                        })
+                        .collect(),
+                },
+                encoded_args => {
+                    soft_panic_or_log!(
+                        "fused window function arguments are not a record with one field per call"
+                    );
+                    encoded_args
+                }
+            },
+            _ => encoded_args,
+        }
+    }
+
     fn window_func_applied_to<F>(
         id_gen: &mut mz_ore::id_gen::IdGen,
         col_map: &ColumnMap,
@@ -1382,7 +1460,7 @@ impl HirScalarExpr {
         subquery_map: &Option<&BTreeMap<HirScalarExpr, usize>>,
         partition_by: Vec<HirScalarExpr>,
         order_by: Vec<HirScalarExpr>,
-        mir_aggr_func: AggregateFunc,
+        mut mir_aggr_func: AggregateFunc,
         lower_args: F,
         context: &Context,
     ) -> Result<MirScalarExpr, PlanError>
@@ -1396,6 +1474,7 @@ impl HirScalarExpr {
             Vec<MirScalarExpr>,
             MirScalarExpr,
             SqlScalarType,
+            &mut AggregateFunc,
         ) -> Result<(MirScalarExpr, SqlColumnType), PlanError>,
     {
         // Example MIRs for a window function (specifically, a window aggregation):
@@ -1524,6 +1603,7 @@ impl HirScalarExpr {
                         order_by_mir,
                         original_row_record,
                         original_row_record_type,
+                        &mut mir_aggr_func,
                     )?;
 
                     let aggregate = mz_expr::AggregateExpr {

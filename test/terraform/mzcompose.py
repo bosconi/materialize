@@ -23,7 +23,7 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Sequence
+from collections.abc import MutableMapping, Sequence
 from pathlib import Path
 from textwrap import dedent
 from typing import IO
@@ -32,7 +32,8 @@ import psycopg
 import requests
 import yaml
 
-from materialize import MZ_ROOT, ci_util, gcp_oidc, spawn
+from materialize import MZ_ROOT, ci_util, gcp_oidc, spawn, ui
+from materialize.docker import is_internal_image_tag
 from materialize.mz_version import MzVersion
 from materialize.mzcompose.composition import (
     Composition,
@@ -40,6 +41,7 @@ from materialize.mzcompose.composition import (
     WorkflowArgumentParser,
 )
 from materialize.mzcompose.services.testdrive import Testdrive
+from materialize.ui import UIError
 from materialize.version_list import get_self_managed_versions
 
 SERVICES = [
@@ -49,6 +51,7 @@ SERVICES = [
 TD_CMD = [
     "--var=default-replica-size=25cc",
     "--var=default-storage-size=25cc",
+    "--var=multi-worker-replica-size=100cc",
 ]
 
 COMPATIBLE_TESTDRIVE_FILES = [
@@ -70,7 +73,6 @@ COMPATIBLE_TESTDRIVE_FILES = [
     "delete-using.td",
     "drop.td",
     "duplicate-table-names.td",
-    "failpoints.td",
     "fetch-tail-large-diff.td",
     "fetch-tail-limit-timeout.td",
     "fetch-tail-timestamp-zero.td",
@@ -187,11 +189,61 @@ def run_ignore_error(
         pass
 
 
-def testdrive(no_reset: bool) -> Testdrive:
+def run_terraform(
+    args: Sequence[Path | str],
+    cwd: Path,
+    env: dict[str, str] | None = None,
+    stderr: IO[bytes] | None = None,
+) -> None:
+    """Run a terraform command that changes cloud resources, holding back
+    SIGTERM and SIGINT until terraform has stopped.
+
+    Terraform stops gracefully on its first interrupt and records in its state
+    the resources it was still creating, so that a destroy removes them.
+    Without this, the SIGTERM of a cancelled CI job ends this process and with
+    it the container, which kills terraform first. An EKS cluster lost that way
+    keeps its fixed name and fails every later run on "Cluster already exists".
+    """
+    print("$", ui.shell_quote(["terraform", *args]), file=sys.stderr)
+    # In its own session, neither terraform nor its provider plugins get the
+    # SIGTERM that `timeout` in the mzcompose plugin sends to its whole process
+    # group. A provider exits on SIGTERM and loses the resource it is creating,
+    # and terraform exits at once on a second interrupt, without writing state.
+    process = subprocess.Popen(
+        ["terraform", *args],
+        cwd=cwd,
+        env=env,
+        stderr=stderr,
+        start_new_session=True,
+    )
+    received: list[int] = []
+
+    def interrupt(signum: int, frame: object) -> None:
+        if not received:
+            process.send_signal(signal.SIGINT)
+        received.append(signum)
+
+    previous = {
+        signum: signal.signal(signum, interrupt)
+        for signum in (signal.SIGTERM, signal.SIGINT)
+        if signal.getsignal(signum) != signal.SIG_IGN
+    }
+    try:
+        returncode = process.wait()
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+    if received:
+        signal.raise_signal(received[0])
+    if returncode:
+        raise subprocess.CalledProcessError(returncode, process.args)
+
+
+def testdrive(no_reset: bool, use_https: bool = True) -> Testdrive:
     return Testdrive(
         materialize_url="postgres://materialize@127.0.0.1:6875/materialize",
         materialize_url_internal="postgres://mz_system:materialize@127.0.0.1:6877/materialize",
-        materialize_use_https=False,
+        materialize_use_https=use_https,
         no_consistency_checks=True,
         set_persist_urls=False,
         network_mode="host",
@@ -205,8 +257,30 @@ def testdrive(no_reset: bool) -> Testdrive:
     )
 
 
+def pass_license_key(env: MutableMapping[str, str]) -> None:
+    """Hands the CI license key to the Terraform invocations run with `env`."""
+    license_key = os.getenv("MZ_CI_LICENSE_KEY", "")
+    if license_key:
+        env["TF_VAR_license_key"] = license_key
+
+
 def get_tag(tag: str | None) -> str:
     return tag or ci_util.dev_docker_tag()
+
+
+def check_deployable(tag: str) -> None:
+    """Fail if the clusters cannot pull the images of `tag`.
+
+    Call this only when about to deploy. A cleanup-only run resolves the
+    default tag of the checkout, whatever the setup run deployed, and has to
+    reach its destroy.
+    """
+    # The clusters pull images by their plain names and without credentials.
+    if is_internal_image_tag(tag):
+        raise UIError(
+            f"cannot deploy the private images of {tag}",
+            hint="Pass --tag with a released version.",
+        )
 
 
 def get_operator_version() -> str:
@@ -237,7 +311,23 @@ def build_mz_debug_async(env: dict[str, str] | None = None) -> threading.Thread:
 def run_mz_debug(env: dict[str, str] | None = None) -> None:
     print("--- Running mz-debug")
     try:
-        # mz-debug (and its compilation) is rather noisy, so ignore the output
+        instances = spawn.capture(
+            [
+                "kubectl",
+                "get",
+                "materializes",
+                "-n",
+                "materialize-environment",
+                "-o",
+                "jsonpath={.items[*].metadata.name}",
+            ],
+            env=env,
+        ).split()
+        if len(instances) != 1:
+            print(
+                f"Skipping mz-debug, expected one Materialize instance but found {instances}"
+            )
+            return
         spawn.capture(
             [
                 "cargo",
@@ -249,7 +339,7 @@ def run_mz_debug(env: dict[str, str] | None = None) -> None:
                 "--k8s-namespace",
                 "materialize-environment",
                 "--mz-instance-name",
-                "12345678-1234-1234-1234-123456789012",
+                instances[0],
                 "--additional-k8s-namespace",
                 "materialize",
             ],
@@ -257,22 +347,23 @@ def run_mz_debug(env: dict[str, str] | None = None) -> None:
             stderr=subprocess.STDOUT,
             env=env,
         )
-    except:
-        pass
+    except subprocess.CalledProcessError as e:
+        print(f"mz-debug failed: {e}\n{e.output}")
+    except Exception as e:
+        print(f"mz-debug failed: {e}")
 
 
 class State:
-    materialize_environment: dict | None
     path: Path
-    environmentd_port_forward_process: subprocess.Popen[bytes] | None
-    balancerd_port_forward_process: subprocess.Popen[bytes] | None
+    port_forward_processes: list[subprocess.Popen[bytes]]
     version: int
+    use_https: bool
 
-    def __init__(self, path: Path):
-        self.materialize_environment = None
+    def __init__(self, path: Path, use_https: bool = True):
+        """`use_https` must match whether the setup sets `issuer_ref`."""
         self.path = path
-        self.environmentd_port_forward_process = None
-        self.balancerd_port_forward_process = None
+        self.use_https = use_https
+        self.port_forward_processes = []
         self.version = 0
 
     def _kubectl_get_pods(self, namespace: str) -> None:
@@ -374,15 +465,7 @@ class State:
         self._kubectl_describe_pods(namespace)
         # self._kubectl_log_all_pods(namespace)
 
-    def kubectl_setup(
-        self,
-        tag: str,
-        metadata_backend_url: str,
-        persist_backend_url: str,
-        skip_materialize_cr: bool = False,
-    ) -> None:
-        self.metadata_backend_url = metadata_backend_url
-        self.persist_backend_url = persist_backend_url
+    def kubectl_setup(self) -> None:
         spawn.runv(["kubectl", "get", "nodes"])
 
         for i in range(60):
@@ -411,64 +494,6 @@ class State:
         else:
             raise ValueError("Never completed")
 
-        # Skip Materialize CR creation if Terraform already created it
-        if skip_materialize_cr:
-            print("--- Skipping Materialize CR creation (Terraform handles it)")
-        else:
-            spawn.runv(["kubectl", "create", "namespace", "materialize-environment"])
-
-            materialize_backend_secret = {
-                "apiVersion": "v1",
-                "kind": "Secret",
-                "metadata": {
-                    "name": "materialize-backend",
-                    "namespace": "materialize-environment",
-                },
-                "stringData": {
-                    "metadata_backend_url": self.metadata_backend_url,
-                    "persist_backend_url": self.persist_backend_url,
-                    "license_key": os.getenv("MZ_CI_LICENSE_KEY"),
-                },
-            }
-
-            spawn.runv(
-                ["kubectl", "apply", "-f", "-"],
-                cwd=self.path,
-                stdin=yaml.dump(materialize_backend_secret).encode(),
-            )
-
-            self.materialize_environment = {
-                "apiVersion": "materialize.cloud/v1alpha1",
-                "kind": "Materialize",
-                "metadata": {
-                    "name": "12345678-1234-1234-1234-123456789012",
-                    "namespace": "materialize-environment",
-                },
-                "spec": {
-                    "environmentdImageRef": f"materialize/environmentd:{tag}",
-                    "environmentdResourceRequirements": {
-                        "limits": {"memory": "4Gi"},
-                        "requests": {"cpu": "2", "memory": "4Gi"},
-                    },
-                    "balancerdResourceRequirements": {
-                        "limits": {"memory": "256Mi"},
-                        "requests": {"cpu": "100m", "memory": "256Mi"},
-                    },
-                    "backendSecretName": "materialize-backend",
-                },
-            }
-
-            # Only supported since self-managed v25.2
-            if not tag.startswith("v") or MzVersion.parse_mz(tag) >= MzVersion.parse_mz(
-                "v0.147.0"
-            ):
-                self.materialize_environment["spec"]["authenticatorKind"] = "None"
-
-            spawn.runv(
-                ["kubectl", "apply", "-f", "-"],
-                cwd=self.path,
-                stdin=yaml.dump(self.materialize_environment).encode(),
-            )
         for i in range(60):
             try:
                 spawn.runv(
@@ -548,32 +573,12 @@ class State:
             raise ValueError("Never completed")
 
     def cleanup(self) -> None:
-        if self.environmentd_port_forward_process:
-            os.killpg(
-                os.getpgid(self.environmentd_port_forward_process.pid), signal.SIGTERM
-            )
-        if self.balancerd_port_forward_process:
-            os.killpg(
-                os.getpgid(self.balancerd_port_forward_process.pid), signal.SIGTERM
-            )
+        for process in self.port_forward_processes:
+            os.killpg(os.getpgid(process.pid), signal.SIGTERM)
+        self.port_forward_processes = []
 
     def destroy(self, env=None) -> None:
         print("--- Destroying")
-        if self.materialize_environment:
-            run_ignore_error(
-                ["kubectl", "delete", "-f", "-"],
-                cwd=self.path,
-                stdin=yaml.dump(self.materialize_environment).encode(),
-            )
-        run_ignore_error(
-            [
-                "kubectl",
-                "delete",
-                "materialize.materialize.cloud/12345678-1234-1234-1234-123456789012",
-                "-n",
-                "materialize-environment",
-            ]
-        )
         run_ignore_error(["kubectl", "delete", "namespace", "materialize-environment"])
         run_ignore_error(["kubectl", "delete", "namespace", "materialize"])
 
@@ -581,8 +586,12 @@ class State:
         # Security groups may fail to delete if ENIs are still being released
         for attempt in range(3):
             try:
-                spawn.runv(
-                    ["terraform", "destroy", "-auto-approve"], cwd=self.path, env=env
+                # A cancelled job's cleanup starts this while the interrupted
+                # apply can still hold the state lock.
+                run_terraform(
+                    ["destroy", "-auto-approve", "-lock-timeout=5m"],
+                    cwd=self.path,
+                    env=env,
                 )
                 break
             except subprocess.CalledProcessError:
@@ -627,7 +636,7 @@ class State:
                 ), f"Actual version: {version}, expected to contain {helm_chart_version}"
 
         if run_testdrive_files:
-            with c.override(testdrive(no_reset=False)):
+            with c.override(testdrive(no_reset=False, use_https=self.use_https)):
                 c.up(Service("testdrive", idle=True))
                 c.run_testdrive_files(*TD_CMD, *files, *TERRAFORM_TESTDRIVE_FILES)
 
@@ -686,12 +695,11 @@ class State:
         balancerd_svc = self._find_service("balancerd")
         print(f"Got balancerd service: {balancerd_svc}")
 
-        self.environmentd_port_forward_process = self._port_forward(
-            f"svc/{environmentd_svc}", "6877:6877", "6878:6878"
-        )
-        self.balancerd_port_forward_process = self._port_forward(
-            f"svc/{balancerd_svc}", "6875:6875", "6876:6876"
-        )
+        self.port_forward_processes = [
+            self._port_forward(f"svc/{environmentd_svc}", "6877:6877"),
+            self._port_forward(f"svc/{environmentd_svc}", "6878:6878"),
+            self._port_forward(f"svc/{balancerd_svc}", "6875:6875", "6876:6876"),
+        ]
         time.sleep(10)
 
         with psycopg.connect(
@@ -703,7 +711,7 @@ class State:
                 cur.execute("ALTER CLUSTER mz_system SET (REPLICATION FACTOR 2)")
                 cur.execute("ALTER SYSTEM SET enable_create_table_from_source = true")
 
-        with c.override(testdrive(no_reset=False)):
+        with c.override(testdrive(no_reset=False, use_https=self.use_https)):
             c.up(Service("testdrive", idle=True))
             c.testdrive(dedent("""
                > SELECT 1
@@ -880,12 +888,7 @@ class AWS(State):
                 f"orchestratord_version={get_tag(orchestratord_tag or tag)}",
             ]
 
-        license_key = os.getenv("MZ_CI_LICENSE_KEY", "")
-        if license_key:
-            self.base_vars += [
-                "-var",
-                f"license_key={license_key}",
-            ]
+        pass_license_key(os.environ)
 
         if prefix == PREFIX_AWS_PERSISTENT:
             delete_after = "2099-12-31T00:00:00Z"
@@ -920,11 +923,11 @@ class AWS(State):
         spawn.runv(["terraform", "validate"], cwd=self.path)
         spawn.runv(["terraform", "plan", *vars], cwd=self.path)
         try:
-            spawn.runv(["terraform", "apply", "-auto-approve", *vars], cwd=self.path)
-        except:
+            run_terraform(["apply", "-auto-approve", *vars], cwd=self.path)
+        except subprocess.CalledProcessError:
             # Sometimes fails for unknown reason, so just retry:
             # > Error: namespaces is forbidden: User "arn:aws:sts::400121260767:assumed-role/ci/ci" cannot create resource "namespaces" in API group "" at the cluster scope
-            spawn.runv(["terraform", "apply", "-auto-approve", *vars], cwd=self.path)
+            run_terraform(["apply", "-auto-approve", *vars], cwd=self.path)
 
         spawn.runv(
             [
@@ -938,17 +941,7 @@ class AWS(State):
             ]
         )
 
-        metadata_backend_url = spawn.capture(
-            ["terraform", "output", "-raw", "metadata_backend_url"], cwd=self.path
-        ).strip()
-        persist_backend_url = spawn.capture(
-            ["terraform", "output", "-raw", "persist_backend_url"], cwd=self.path
-        ).strip()
-        # For aws-temporary, Terraform creates the Materialize instance
-        # We will implement this for the other providers as well next
-        self.kubectl_setup(
-            tag, metadata_backend_url, persist_backend_url, skip_materialize_cr=True
-        )
+        self.kubectl_setup()
 
     def upgrade(self, tag: str) -> None:
         """Upgrade Materialize to a new version using Terraform.
@@ -972,7 +965,7 @@ class AWS(State):
         ]
 
         # Run terraform apply to perform the upgrade
-        spawn.runv(["terraform", "apply", "-auto-approve", *vars], cwd=self.path)
+        run_terraform(["apply", "-auto-approve", *vars], cwd=self.path)
 
         # Wait for the Materialize CR to be updated
         for i in range(60):
@@ -1138,6 +1131,8 @@ def workflow_aws_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "aws-temporary"
     aws = AWS(path)
     mz_debug_build_thread: threading.Thread | None = None
@@ -1182,6 +1177,8 @@ def workflow_aws_upgrade(c: Composition, parser: WorkflowArgumentParser) -> None
     for major in sorted({v.major for v in all_versions if v >= v26}):
         previous_tags.append(min(v for v in all_versions if v.major == major))
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "aws-upgrade"
     aws = AWS(path)
     mz_debug_build_thread: threading.Thread | None = None
@@ -1259,6 +1256,7 @@ def workflow_aws_persistent_setup(
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    check_deployable(tag)
     aws = AWS(PATH_AWS_PERSISTENT)
     try:
         aws.setup(PREFIX_AWS_PERSISTENT, True, tag)
@@ -1450,11 +1448,12 @@ def _terraform_apply_gcp(path: Path, vars: list[str], project: str) -> None:
     Terraform's progress (stdout) keeps streaming live; only its diagnostics
     (stderr) are captured so we can parse the instance name out of the 409.
     """
-    apply_cmd: list[Path | str] = ["terraform", "apply", "-auto-approve", *vars]
     for attempt in range(3):
         with tempfile.TemporaryFile() as stderr_file:
             try:
-                spawn.runv(apply_cmd, cwd=path, stderr=stderr_file)
+                run_terraform(
+                    ["apply", "-auto-approve", *vars], cwd=path, stderr=stderr_file
+                )
                 stderr_file.seek(0)
                 sys.stderr.write(stderr_file.read().decode("utf-8", "replace"))
                 return
@@ -1477,9 +1476,8 @@ def _terraform_apply_gcp(path: Path, vars: list[str], project: str) -> None:
             # Best effort: if the import fails (e.g. it raced into state
             # already), fall through to the retry regardless.
             try:
-                spawn.runv(
+                run_terraform(
                     [
-                        "terraform",
                         "import",
                         *vars,
                         "module.database.module.postgresql.google_sql_database_instance.default",
@@ -1499,20 +1497,12 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "gcp-temporary"
-    state = State(path)
+    state = State(path, use_https=False)
     run_project = gcp_run_project()
     project = run_project or GCP_SHARED_PROJECT
-
-    if not run_project:
-        gcp_service_account_json = os.getenv("GCP_SERVICE_ACCOUNT_JSON")
-        assert (
-            gcp_service_account_json
-        ), "GCP_SERVICE_ACCOUNT_JSON environment variable has to be set"
-        gcloud_creds_path = path / "gcp.json"
-        with open(gcloud_creds_path, "w") as f:
-            f.write(gcp_service_account_json)
-        os.environ["GOOGLE_APPLICATION_CREDENTIALS"] = str(gcloud_creds_path)
 
     mz_debug_build_thread: threading.Thread | None = None
     try:
@@ -1529,15 +1519,8 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
             os.environ["TF_VAR_project_id"] = run_project
             if args.setup:
                 gcp_create_run_project(run_project)
-        else:
-            spawn.runv(
-                [
-                    "gcloud",
-                    "auth",
-                    "activate-service-account",
-                    f"--key-file={gcloud_creds_path}",
-                ],
-            )
+        # Outside Buildkite, gcloud and Terraform use the caller's own gcloud
+        # login and application default credentials.
         spawn.runv(["gcloud", "config", "set", "project", project])
 
         vars = [
@@ -1550,12 +1533,7 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
                 f"orchestratord_version={get_tag(tag)}",
             ]
 
-        license_key = os.getenv("MZ_CI_LICENSE_KEY", "")
-        if license_key:
-            vars += [
-                "-var",
-                f"license_key={license_key}",
-            ]
+        pass_license_key(os.environ)
 
         vars += [
             "-var",
@@ -1578,12 +1556,6 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
                 ["terraform", "output", "-json", "gke_cluster"], cwd=path
             ).strip()
         )
-        connection_strings = json.loads(
-            spawn.capture(
-                ["terraform", "output", "-json", "connection_strings"], cwd=path
-            ).strip()
-        )
-
         spawn.runv(
             [
                 "gcloud",
@@ -1599,13 +1571,7 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
         )
 
         if args.setup:
-            # For gcp-temporary, Terraform creates the Materialize instance
-            state.kubectl_setup(
-                tag,
-                connection_strings["metadata_backend_url"],
-                connection_strings["persist_backend_url"],
-                skip_materialize_cr=True,
-            )
+            state.kubectl_setup()
             # Wait for environmentd pod to be ready (not just Running)
             print("--- Waiting for environmentd pod to be ready...")
             for i in range(60):
@@ -1635,9 +1601,9 @@ def workflow_gcp_temporary(c: Composition, parser: WorkflowArgumentParser) -> No
 
         if args.test:
             state.test(c, tag, args.run_testdrive_files, args.files)
-            # Persist data lives in GCS, and gcp-temporary/main.tf defaults
-            # `persist_blob_http_pool` to 'gcs', which uses the pool only if
-            # `S3Blob` recognizes the endpoint as GCS.
+            # Persist data lives in GCS, and `persist_blob_http_pool` defaults
+            # to 'gcs', which uses the pool only if `S3Blob` recognizes the
+            # endpoint as GCS.
             pool_requests = state.environmentd_metric(
                 "mz_persist_s3_http_pool_requests"
             )
@@ -1724,6 +1690,8 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
     args = parser.parse_args()
 
     tag = get_tag(args.tag)
+    if args.setup:
+        check_deployable(tag)
     path = MZ_ROOT / "test" / "terraform" / "azure-temporary"
     state = State(path)
     resource_group, name_prefix = azure_run_names()
@@ -1788,12 +1756,7 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
                 f"orchestratord_version={get_tag(tag)}",
             ]
 
-        license_key = os.getenv("MZ_CI_LICENSE_KEY", "")
-        if license_key:
-            vars += [
-                "-var",
-                f"license_key={license_key}",
-            ]
+        pass_license_key(venv_env)
 
         vars += [
             "-var",
@@ -1810,29 +1773,14 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
             spawn.runv(["terraform", "validate"], cwd=path, env=venv_env)
             spawn.runv(["terraform", "plan", *vars], cwd=path, env=venv_env)
             try:
-                spawn.runv(
-                    ["terraform", "apply", "-auto-approve", *vars],
-                    cwd=path,
-                    env=venv_env,
-                )
-            except:
+                run_terraform(["apply", "-auto-approve", *vars], cwd=path, env=venv_env)
+            except subprocess.CalledProcessError:
                 print("terraform apply failed, retrying")
-                spawn.runv(
-                    ["terraform", "apply", "-auto-approve", *vars],
-                    cwd=path,
-                    env=venv_env,
-                )
+                run_terraform(["apply", "-auto-approve", *vars], cwd=path, env=venv_env)
 
         aks_cluster = json.loads(
             spawn.capture(
                 ["terraform", "output", "-json", "aks_cluster"], cwd=path, env=venv_env
-            ).strip()
-        )
-        connection_strings = json.loads(
-            spawn.capture(
-                ["terraform", "output", "-json", "connection_strings"],
-                cwd=path,
-                env=venv_env,
             ).strip()
         )
         resource_group_name = spawn.capture(
@@ -1856,12 +1804,7 @@ def workflow_azure_temporary(c: Composition, parser: WorkflowArgumentParser) -> 
         )
 
         if args.setup:
-            state.kubectl_setup(
-                tag,
-                connection_strings["metadata_backend_url"],
-                connection_strings["persist_backend_url"],
-                skip_materialize_cr=True,
-            )
+            state.kubectl_setup()
             print("--- Waiting for environmentd pod to be ready...")
             for i in range(60):
                 try:

@@ -46,6 +46,7 @@ use mz_cloud_resources::crd::{
     ManagedResource,
     balancer::v1alpha1::{Balancer, BalancerSpec},
     console::v1alpha1::{BalancerdRef, Console, ConsoleSpec, HttpConnectionScheme},
+    materialize::LAST_KNOWN_RESOURCE_ID_ANNOTATION,
     materialize::MaterializeRolloutStrategy,
     materialize::v1alpha1::{Materialize, MaterializeStatus},
 };
@@ -88,6 +89,9 @@ pub struct Config {
     pub ephemeral_volume_class: Option<String>,
     pub scheduler_name: Option<String>,
     pub enable_security_context: bool,
+    /// Whether to run environmentd and clusterd pods in a Kubernetes user
+    /// namespace (`hostUsers: false`).
+    pub enable_user_namespaces: bool,
     pub enable_internal_statement_logging: bool,
     pub statement_logging_max_sample_rate: Option<f64>,
     pub statement_logging_target_data_rate: Option<usize>,
@@ -144,7 +148,6 @@ pub struct Config {
     pub default_certificate_specs: DefaultCertificateSpecs,
 
     pub disable_license_key_checks: bool,
-    pub license_key_intermediate_certs: Vec<String>,
     pub disable_database_network_policies: bool,
 
     pub tracing: TracingCliArgs,
@@ -259,7 +262,10 @@ impl Context {
         resources_hash: String,
     ) -> Result<Option<Action>, Error> {
         let step = metadata.step("promote");
-        if let Some(action) = resources.promote_services(client, &mz.namespace()).await? {
+        if let Some(action) = resources
+            .promote_services(client, mz.should_force_promote(), &mz.namespace())
+            .await?
+        {
             step.finish(Outcome::Waiting);
             return Ok(Some(action));
         }
@@ -330,6 +336,49 @@ impl Context {
 
         Ok(())
     }
+
+    /// Checks that no other Materialize resource uses, or is about to use,
+    /// `resource_id`, the ID that `mz`'s initial status gets. That ID comes
+    /// from `mz`'s [`LAST_KNOWN_RESOURCE_ID_ANNOTATION`] if it has one, and is
+    /// random otherwise.
+    ///
+    /// Resources are named after the resource ID, so two Materialize
+    /// resources sharing one would manage, and tear down, each other's
+    /// resources.
+    async fn check_resource_id_conflicts(
+        &self,
+        client: &Client,
+        mz: &Materialize,
+        resource_id: &str,
+    ) -> Result<(), Error> {
+        let mz_api: Api<Materialize> = Api::all(client.clone());
+        let all_mz = mz_api.list(&ListParams::default()).await?;
+        for existing_mz in &all_mz.items {
+            if existing_mz.metadata.uid == mz.metadata.uid {
+                continue;
+            }
+            // A resource with no status yet takes its ID from its annotation,
+            // so two new resources asking for the same ID both conflict.
+            let existing_resource_id = match &existing_mz.status {
+                Some(status) => Some(status.resource_id.as_str()),
+                None => existing_mz
+                    .annotations()
+                    .get(LAST_KNOWN_RESOURCE_ID_ANNOTATION)
+                    .map(|id| id.as_str()),
+            };
+            if existing_resource_id == Some(resource_id) {
+                return Err(Error::Anyhow(anyhow::anyhow!(
+                    "Materialize resource {}/{} would use resource ID {resource_id}, which Materialize resource {}/{} already uses. If it comes from the {LAST_KNOWN_RESOURCE_ID_ANNOTATION} annotation, delete the old resource first, or remove the annotation to get a new resource ID.",
+                    mz.namespace(),
+                    mz.name_unchecked(),
+                    existing_mz.namespace(),
+                    existing_mz.name_unchecked(),
+                )));
+            }
+        }
+
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -348,6 +397,15 @@ impl k8s_controller::Context for Context {
         metadata: &mut TraceMetadata,
     ) -> Result<Option<Action>, Self::Error> {
         let metadata = &*metadata;
+        // First, so that the environment stays described while reconciling
+        // it fails. Every status write triggers another pass, which publishes
+        // the new active generation.
+        self.metrics.observe_environment(
+            &mz.namespace(),
+            &mz.name_unchecked(),
+            mz.spec.environment_id,
+            mz.status.as_ref().map(|status| status.active_generation),
+        );
         let mz_api: Api<Materialize> = Api::namespaced(client.clone(), &mz.namespace());
         let balancer_api: Api<Balancer> = Api::namespaced(client.clone(), &mz.namespace());
         let console_api: Api<Console> = Api::namespaced(client.clone(), &mz.namespace());
@@ -356,6 +414,8 @@ impl k8s_controller::Context for Context {
         let status = mz.status();
         if mz.status.is_none() {
             let step = metadata.step("initialize_status");
+            self.check_resource_id_conflicts(&client, mz, &status.resource_id)
+                .await?;
             self.update_status(metadata, &mz_api, mz, status, true)
                 .await?;
             step.finish(Outcome::Completed);
@@ -375,7 +435,6 @@ impl k8s_controller::Context for Context {
                 str::from_utf8(&license_key.0)
                     .context("invalid utf8")?
                     .trim(),
-                &self.config.license_key_intermediate_certs,
             )?;
             let environment_id = license_key
                 .environment_id
@@ -481,7 +540,7 @@ impl k8s_controller::Context for Context {
         // environment resources because when we apply them, we want to apply
         // them with data that uses the new generation
         let active_resources =
-            generation::Resources::new(&self.config, mz, status.active_generation);
+            generation::Resources::new(&self.config, mz, status.active_generation)?;
         let has_current_changes = status.resources_hash != active_resources.generate_hash();
         let active_generation = status.active_generation;
         let next_generation = active_generation + 1;
@@ -493,7 +552,7 @@ impl k8s_controller::Context for Context {
 
         // here we regenerate the environment resources using the
         // same inputs except with an updated generation
-        let resources = generation::Resources::new(&self.config, mz, desired_generation);
+        let resources = generation::Resources::new(&self.config, mz, desired_generation)?;
         let resources_hash = resources.generate_hash();
 
         let mut result = match (
@@ -1030,6 +1089,8 @@ impl k8s_controller::Context for Context {
         _metadata: &mut TraceMetadata,
     ) -> Result<Option<Action>, Self::Error> {
         self.set_needs_update(mz, false);
+        self.metrics
+            .forget_environment(&mz.namespace(), &mz.name_unchecked());
 
         Ok(None)
     }

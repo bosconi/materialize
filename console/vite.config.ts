@@ -91,6 +91,24 @@ function buildDefinitions() {
   };
 }
 
+// vite-plugin-svgr transforms its output with oxc under Vite 8 and defaults
+// `lang` to "jsx", which cannot parse the TypeScript that `svgrTemplate` emits.
+const svgrOxcOptions = { lang: "tsx" } as const;
+
+// Version 11 of the plugin names Vercel deploys after the bare environment.
+// This keeps the `vercel-` prefix that existing deploys have.
+function getSentryDeploy() {
+  const vercelEnv = process.env.VERCEL_TARGET_ENV;
+  if (!process.env.VERCEL || !vercelEnv) return false;
+
+  return {
+    env: `vercel-${vercelEnv}`,
+    url: process.env.VERCEL_URL
+      ? `https://${process.env.VERCEL_URL}`
+      : undefined,
+  };
+}
+
 const plugins = [
   wasm(),
   createHtmlPlugin({
@@ -103,9 +121,7 @@ const plugins = [
       typescript: true,
       template: svgrTemplate,
     },
-    esbuildOptions: {
-      loader: "tsx",
-    },
+    oxcOptions: svgrOxcOptions,
     // A minimatch pattern, or array of patterns, which specifies the files in the build the plugin should include.
     include: "**/*.svg?react",
   }),
@@ -113,7 +129,9 @@ const plugins = [
   react(),
   babel({
     plugins: ["@emotion"],
-    presets: ["jotai/babel/preset"],
+    // The preset only labels atoms created by jotai imports, so name the
+    // `loadable` helper from `~/jotai`.
+    presets: [["jotai-babel/preset", { customAtomNames: ["loadable"] }]],
   }),
 ];
 
@@ -124,6 +142,7 @@ if (seperateSourceMaps) {
       project: "console",
       release: {
         name: getSentryRelease(),
+        deploy: getSentryDeploy(),
       },
       authToken: process.env.SENTRY_AUTH_TOKEN,
     }),
@@ -150,6 +169,11 @@ export default defineConfig({
   server: {
     host: "local.dev.materialize.com",
     port: 3000,
+    // NOTE: Without this, the first page load makes Vite bundle dependencies
+    // again and reload every open page. A page that loads in parallel was
+    // observed to get "504 Outdated Optimize Dep" and never render, which
+    // timed out the E2E tests.
+    warmup: { clientFiles: ["./src/index.tsx"] },
     /**
      * Proxy any requests from :3000 to environmentd/balancerd ports to avoid CORs issues.
      * We assume that any local instance of Materialize is exposed on localhost:6876.

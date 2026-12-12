@@ -86,7 +86,7 @@ use mz_auth::user::ExternalUserMetadata;
 use mz_authenticator::Authenticator;
 use mz_controller::ReplicaHttpLocator;
 use mz_dyncfg::ConfigSet;
-use mz_frontegg_auth::Error as FronteggError;
+use mz_frontegg_auth::{AuthSessionHandle, Error as FronteggError};
 use mz_http_util::DynamicFilterTarget;
 use mz_ore::cast::u64_to_usize;
 use mz_ore::metrics::MetricsRegistry;
@@ -171,11 +171,8 @@ pub struct HttpConfig {
     /// `resource` field, RFC 9728). When `None`, callers fall back to the
     /// request's `Host` header, which is correct for unproxied dev setups
     /// but loses fidelity behind a load balancer that rewrites Host.
-    ///
-    /// We deliberately do NOT consult `X-Forwarded-Host` or
-    /// `X-Forwarded-Proto`: there is no proxy-trust model in environmentd
-    /// today, and an attacker reaching the server directly can otherwise
-    /// poison the published metadata URLs.
+    /// `X-Forwarded-*` headers are never consulted, see the
+    /// `oauth_metadata` module docs.
     pub http_host_name: Option<String>,
     pub frontegg_oauth_issuer_url: Option<String>,
     pub concurrent_webhook_req: Arc<tokio::sync::Semaphore>,
@@ -546,8 +543,10 @@ impl HttpServer {
         }
 
         // MCP (Model Context Protocol) endpoints
-        // Enabled via runtime `routes_enabled.mcp_agent` and `routes_enabled.mcp_developer` configuration
-        if routes_enabled.mcp_agent.is_enabled() || routes_enabled.mcp_developer.is_enabled() {
+        if routes_enabled.mcp_agent.is_enabled()
+            || routes_enabled.mcp_developer.is_enabled()
+            || routes_enabled.mcp.is_enabled()
+        {
             use tracing::info;
 
             // RFC 9728 Protected Resource Metadata. Public route: MCP
@@ -559,11 +558,14 @@ impl HttpServer {
             // RFC 9728 §3.1 lets clients look up per-resource metadata
             // via a path-suffixed well-known URI before falling back to
             // the bare one. The MCP endpoints share an identical
-            // metadata view today, so we serve the same handler at all
-            // three paths.
+            // metadata view, so we serve the same handler at every path.
             let oauth_metadata_router = Router::new()
                 .route(
                     oauth_metadata::PROTECTED_RESOURCE_METADATA_PATH,
+                    routing::get(oauth_metadata::handle_protected_resource_metadata),
+                )
+                .route(
+                    oauth_metadata::PROTECTED_RESOURCE_METADATA_PATH_UNIFIED,
                     routing::get(oauth_metadata::handle_protected_resource_metadata),
                 )
                 .route(
@@ -606,6 +608,18 @@ impl HttpServer {
                     )
                     .authorize(mcp_developer_roles);
                 mcp_router = mcp_router.merge(developer_router);
+            }
+
+            if let RouteGroup::Enabled(mcp_roles) = routes_enabled.mcp {
+                info!("Enabling MCP endpoint: /api/mcp");
+                let unified_router = Router::new()
+                    .route(
+                        "/api/mcp",
+                        routing::post(mcp::handle_mcp_unified)
+                            .get(mcp::handle_mcp_method_not_allowed),
+                    )
+                    .authorize(mcp_roles);
+                mcp_router = mcp_router.merge(unified_router);
             }
 
             // The MCP handlers perform a server-side Origin check against this
@@ -806,6 +820,7 @@ async fn x_materialize_user_header_auth(mut req: Request, next: Next) -> impl In
             authenticated: Authenticated,
             authenticator_kind: mz_auth::AuthenticatorKind::None,
             groups: None,
+            frontegg_session: None,
         });
     }
     Ok(next.run(req).await)
@@ -860,11 +875,14 @@ pub struct AuthedUser {
     authenticator_kind: mz_auth::AuthenticatorKind,
     /// Groups from JWT claims for OIDC group-to-role sync.
     groups: Option<Vec<String>>,
+    /// The refreshing Frontegg session behind an app-password login.
+    frontegg_session: Option<AuthSessionHandle>,
 }
 
 pub struct AuthedClient {
     pub client: SessionClient,
     pub connection_guard: Option<ConnectionHandle>,
+    pub frontegg_session: Option<AuthSessionHandle>,
 }
 
 impl AuthedClient {
@@ -881,6 +899,7 @@ impl AuthedClient {
     where
         F: FnOnce(&mut AdapterSession),
     {
+        let frontegg_session = user.frontegg_session;
         let conn_id = adapter_client.new_conn_id()?;
         let mut session = adapter_client.new_session(
             AdapterSessionConfig {
@@ -898,24 +917,27 @@ impl AuthedClient {
         let connection_guard = active_connection_counter.allocate_connection(session.user())?;
 
         session_config(&mut session);
-        let system_vars = adapter_client.get_system_vars().await;
-        for (key, val) in options {
-            const LOCAL: bool = false;
-            if let Err(err) =
-                session
-                    .vars_mut()
-                    .set(&system_vars, &key, VarInput::Flat(&val), LOCAL)
-            {
-                session.add_notice(AdapterNotice::BadStartupSetting {
-                    name: key.to_string(),
-                    reason: err.to_string(),
-                })
+        if !options.is_empty() {
+            let system_vars = adapter_client.get_system_vars().await;
+            for (key, val) in options {
+                const LOCAL: bool = false;
+                if let Err(err) =
+                    session
+                        .vars_mut()
+                        .set(&system_vars, &key, VarInput::Flat(&val), LOCAL)
+                {
+                    session.add_notice(AdapterNotice::BadStartupSetting {
+                        name: key.to_string(),
+                        reason: err.to_string(),
+                    })
+                }
             }
         }
         let adapter_client = adapter_client.startup(session).await?;
         Ok(AuthedClient {
             client: adapter_client,
             connection_guard,
+            frontegg_session,
         })
     }
 }
@@ -1011,8 +1033,8 @@ where
 /// Per-request decision about which `WWW-Authenticate` challenges to emit
 /// on a 401, computed by the auth middleware.
 ///
-/// Carries both the `Basic` toggle (today's behavior, kept for the SQL HTTP
-/// layer and friends) and an optional `Bearer` challenge with a
+/// Carries both the `Basic` toggle, which the SQL HTTP layer also uses, and
+/// an optional `Bearer` challenge with a
 /// `resource_metadata` URL per RFC 9728. The Bearer challenge is only set on
 /// routes that attach an [`oauth_metadata::McpOAuthConfig`] extension; other
 /// routes emit only `Basic` so their behavior is unchanged.
@@ -1501,6 +1523,7 @@ pub(crate) async fn ensure_session_unexpired(
         authenticated: session_data.authenticated,
         authenticator_kind: session_data.authenticator_kind,
         groups: None,
+        frontegg_session: None,
     })
 }
 
@@ -1510,6 +1533,7 @@ async fn auth(
     challenges: &WwwAuthenticateChallenges,
     group_claim: Option<&str>,
 ) -> Result<AuthedUser, AuthError> {
+    let mut frontegg_session = None;
     let (name, external_metadata_rx, authenticated, groups) = match authenticator {
         Authenticator::Frontegg(frontegg) => match creds {
             Some(Credentials::Password { username, password }) => {
@@ -1519,6 +1543,7 @@ async fn auth(
                 let name = auth_session.user().into();
                 let groups = auth_session.groups();
                 let external_metadata_rx = Some(auth_session.external_metadata_rx());
+                frontegg_session = Some(auth_session);
                 (name, external_metadata_rx, authenticated, groups)
             }
             Some(Credentials::Token { token }) => {
@@ -1597,6 +1622,7 @@ async fn auth(
         authenticated,
         authenticator_kind: authenticator.kind(),
         groups,
+        frontegg_session,
     })
 }
 

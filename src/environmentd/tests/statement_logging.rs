@@ -372,6 +372,9 @@ fn test_statement_logging_basic() {
 
     let mut client = server.connect_internal(postgres::NoTls).unwrap();
 
+    // `began_at` has millisecond resolution, so `SELECT 1/0`, which fails in
+    // environmentd, can tie with the `CREATE TABLE` after it. Statements run
+    // one at a time, so ordering by `finished_at` next breaks that tie.
     let result = Retry::default()
         .max_duration(Duration::from_secs(30))
         .retry(|_| {
@@ -401,7 +404,7 @@ AND mst.sql !~~ '%unique string to prevent this query showing up in results afte
 AND mst.sql !~~ '%pg_catalog.pg_type%' --this gets executed behind the scenes by tokio-postgres
 OR mst.sql ~~ 'CREATE TABLE%')
 AND mseh.finished_at IS NOT NULL
-ORDER BY mseh.began_at",
+ORDER BY mseh.began_at, mseh.finished_at",
                     &[],
                 )
                 .unwrap();
@@ -432,21 +435,15 @@ ORDER BY mseh.began_at",
             panic!("number of results never became correct: {rows}");
         }
     };
-    // The two queries on generate_series(1,10001) execute at the maximum timestamp
-    assert_eq!(
-        sl_results
-            .iter()
-            .filter(|r| r.execution_timestamp == Some(u64::MAX))
-            .count(),
-        2
-    );
-    // The two queries that can be satisfied by envd (SELECT 1 and SELECT 1/0) have no execution timestamp
+    // The four queries without a timestamp have no execution timestamp: the two that envd
+    // satisfies (SELECT 1 and SELECT 1/0), and the two timestamp-independent ones on
+    // generate_series(1,10001), even though those execute on a cluster.
     assert_eq!(
         sl_results
             .iter()
             .filter(|r| r.execution_timestamp.is_none())
             .count(),
-        2
+        4
     );
     // All other queries have an execution timestamp, in particular, including `CREATE TABLE`.
     assert_eq!(sl_results.len(), 6);
@@ -459,10 +456,8 @@ ORDER BY mseh.began_at",
         // that is hard to get right and interferes with our logic
         // about when to flush to persist. So instead, just check that they're sane.
         if let Some(ts) = r.execution_timestamp {
-            if ts != u64::MAX {
-                let ts = to_datetime(ts);
-                assert!((ts - r.prepared_at).abs() < chrono::Duration::try_seconds(5).unwrap())
-            }
+            let ts = to_datetime(ts);
+            assert!((ts - r.prepared_at).abs() < chrono::Duration::try_seconds(5).unwrap())
         }
     }
     assert!(sl_results[0].result_size.unwrap_or(0) > 0);
@@ -565,7 +560,7 @@ fn run_throttling_test(use_prepared_statement: bool) {
                 .query(
                     "SELECT
     sql,
-    throttled_count
+    mseh.throttled_count
 FROM mz_internal.mz_statement_execution_history mseh
 JOIN mz_internal.mz_prepared_statement_history mpsh
 ON mseh.prepared_statement_id = mpsh.id
@@ -1099,7 +1094,7 @@ fn test_statement_logging_finished_at_excludes_coordinator_queue() {
 }
 
 #[mz_ore::test]
-fn test_statement_logging_frontend_constant_insert_sets_cluster() {
+fn test_statement_logging_constant_insert_sets_cluster() {
     let harness = test_util::TestHarness::default();
     let (server, mut client) = setup_statement_logging_core(1.0, 1.0, "", harness);
 
@@ -1391,7 +1386,7 @@ WHERE mst.sql LIKE $1 AND mseh.finished_at IS NOT NULL",
 // error message.
 #[mz_ore::test]
 #[allow(clippy::disallowed_methods)]
-fn test_statement_logging_cancel_frontend_read_then_write() {
+fn test_statement_logging_cancel_read_then_write() {
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
         .with_system_parameter_default(
@@ -1455,7 +1450,7 @@ fn test_statement_logging_cancel_frontend_read_then_write() {
 // error the user received, not `aborted` with no message.
 #[mz_ore::test]
 #[allow(clippy::disallowed_methods)]
-fn test_statement_logging_timeout_frontend_read_then_write() {
+fn test_statement_logging_timeout_read_then_write() {
     let harness = test_util::TestHarness::default()
         .unsafe_mode()
         .with_system_parameter_default(
@@ -1503,7 +1498,7 @@ fn test_statement_logging_timeout_frontend_read_then_write() {
 // right after the frontend takes it over.
 #[mz_ore::test]
 #[allow(clippy::disallowed_methods)]
-fn test_statement_logging_frontend_read_then_write_transaction_error() {
+fn test_statement_logging_read_then_write_transaction_error() {
     let harness = test_util::TestHarness::default();
     let (server, mut client) = setup_statement_logging_core(1.0, 1.0, "", harness);
 
@@ -1538,7 +1533,7 @@ fn test_statement_logging_frontend_read_then_write_transaction_error() {
 // statement over.
 #[mz_ore::test]
 #[allow(clippy::disallowed_methods)]
-fn test_statement_logging_frontend_read_then_write_rbac_error() {
+fn test_statement_logging_read_then_write_rbac_error() {
     let harness = test_util::TestHarness::default();
     let (server, mut client) = setup_statement_logging_core(1.0, 1.0, "", harness);
 

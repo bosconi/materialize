@@ -13,6 +13,10 @@ import React from "react";
 import server from "~/api/mocks/server";
 import { dummyValidUser } from "~/external-library-wrappers/__mocks__/frontegg";
 import {
+  type ITeamUserPermission,
+  User,
+} from "~/external-library-wrappers/frontegg";
+import {
   disabledEnvironment,
   healthyEnvironment,
   InitializeStateFn,
@@ -23,14 +27,20 @@ import {
 
 import { EnvironmentNotReadyRoutes } from "./EnvironmentNotReadyRoutes";
 
+const mockFlags = vi.hoisted((): Record<string, boolean> => ({}));
+vi.mock("~/hooks/useFlags", () => ({
+  useFlags: () => mockFlags,
+}));
+
 const renderRoutes = (
   initialRouterEntries: string[],
   initializeState: InitializeStateFn = ({ set }) =>
     setFakeEnvironment(set, "aws/us-east-1", disabledEnvironment),
+  user: User = dummyValidUser,
 ) => {
   return renderComponent(
     <RenderWithPathname>
-      <EnvironmentNotReadyRoutes user={dummyValidUser} />
+      <EnvironmentNotReadyRoutes user={user} />
     </RenderWithPathname>,
     { initializeState, initialRouterEntries },
   );
@@ -40,6 +50,7 @@ describe("EnvironmentNotReadyRoutes", () => {
   afterEach(() => {
     server.resetHandlers();
     vi.clearAllMocks();
+    delete mockFlags["byoc-setup-cdx-22"];
   });
 
   it("shows the region selector on the enable-region route", async () => {
@@ -48,6 +59,19 @@ describe("EnvironmentNotReadyRoutes", () => {
       await screen.findByText(
         "Where would you like to run your Materialize environment?",
       ),
+    ).toBeVisible();
+  });
+
+  it("hides region setup from a region admin without database access", async () => {
+    await renderRoutes(["/enable-region"], undefined, {
+      ...dummyValidUser,
+      permissions: [
+        { key: "materialize.environment.read" },
+        { key: "materialize.environment.write" },
+      ] as ITeamUserPermission[],
+    });
+    expect(
+      await screen.findByText("You don't have database access"),
     ).toBeVisible();
   });
 
@@ -68,6 +92,28 @@ describe("EnvironmentNotReadyRoutes", () => {
       "href",
       expect.stringContaining("billing"),
     );
+  });
+
+  it("offers Bring Your Own Cloud next to the region selector", async () => {
+    mockFlags["byoc-setup-cdx-22"] = true;
+    await renderRoutes(["/enable-region"]);
+
+    expect(
+      await screen.findByRole("link", { name: "Bring Your Own Cloud" }),
+    ).toHaveAttribute("href", "/byoc");
+  });
+
+  it("leaves Bring Your Own Cloud out while its flag is off", async () => {
+    await renderRoutes(["/enable-region"]);
+
+    expect(
+      await screen.findByText(
+        "Where would you like to run your Materialize environment?",
+      ),
+    ).toBeVisible();
+    expect(
+      screen.queryByRole("link", { name: "Bring Your Own Cloud" }),
+    ).not.toBeInTheDocument();
   });
 
   it("redirects the root path directly to enable-region", async () => {
