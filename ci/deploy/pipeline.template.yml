@@ -142,6 +142,7 @@ steps:
   - id: deploy-mz-deploy
     label: ":rocket: mz-deploy"
     trigger: deploy-mz-deploy
+    depends_on: deploy-docker
     async: true
     # This pipeline also runs on every push to main, where there is no tag to
     # derive a version from.
