@@ -23,7 +23,8 @@ Tarballs land in the materialize-binaries S3 bucket, served at
 The Linux targets extract the binary from the `mz-deploy` Docker image the
 release build already produced. macOS has no such image and builds from source.
 
-Verify a release:
+Verify a release: check that the `deploy-mz-deploy` build triggered for the tag
+is green, since `deploy` passes when it fails, then:
 
 ```bash
 curl -fL "https://binaries.materialize.com/mz-deploy-latest-$(uname -m)-apple-darwin.tar.gz" | tar -tz
