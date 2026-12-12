@@ -48,41 +48,8 @@ A GA-only step, run after the tarballs are live. Update the
 [Homebrew tap](https://github.com/MaterializeInc/homebrew-materialize) following
 its CONTRIBUTING.md. Homebrew needs a stable URL and checksum, so the formula
 pins an exact version rather than using the `latest` redirect. Never point it at
-a release candidate. The tarballs contain the binary at `mz/bin/mz-deploy`:
-
-```ruby
-class MzDeploy < Formula
-  desc "Declarative SQL project tooling for Materialize"
-  homepage "https://materialize.com"
-  version "26.X.Y"
-  license "BUSL-1.1"
-
-  on_macos do
-    on_arm do
-      url "https://binaries.materialize.com/mz-deploy-v#{version}-aarch64-apple-darwin.tar.gz"
-      sha256 "<sha256 of the macOS tarball>"
-    end
-  end
-
-  on_linux do
-    on_intel do
-      url "https://binaries.materialize.com/mz-deploy-v#{version}-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "<sha256 of the Linux x86_64 tarball>"
-    end
-    on_arm do
-      url "https://binaries.materialize.com/mz-deploy-v#{version}-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "<sha256 of the Linux aarch64 tarball>"
-    end
-  end
-
-  def install
-    bin.install "mz/bin/mz-deploy" => "mz-deploy"
-  end
-
-  test do
-    system "#{bin}/mz-deploy", "--version"
-  end
-end
-```
+a release candidate. Copy the live
+[`Formula/mz-deploy.rb`](https://github.com/MaterializeInc/homebrew-materialize/blob/master/Formula/mz-deploy.rb)
+and bump `version` and the three `sha256` values.
 
 Compute each `sha256` with `curl -fL <url> | shasum -a 256`.
